@@ -517,7 +517,7 @@ export function TgApiKeyboardFlowSim({
         return;
       }
       if (text === cancelLabel) {
-        // 运行端 return "done" → 回到主键盘等待（request_contact 为 one_time，点击后键盘隐藏）
+        // 运行端 return "done" → 回到主键盘等待（取消按钮为 one_time，点击后键盘隐藏）
         flow.stage = "menu";
         setKbMode("none");
         return;
@@ -626,18 +626,12 @@ export function TgApiKeyboardFlowSim({
   const replyKeyboard = useMemo<CustomKeyboardConfig | undefined>(() => {
     if (kbMode === "main") return keyboard;
     if (kbMode === "contact") {
-      const shareLabel = texts().shareContactLabel;
+      // v2.3.1：按需求移除「共享我的手机号」按钮，手机号阶段只保留「取消」。
       const cancelLabel = texts().cancelLabel;
       return {
         options: { resize: true, persistent: false, oneTime: true, inputPlaceholder: "" },
         root: {
           rows: [
-            {
-              id: "sim-kbrow-contact",
-              buttons: [
-                { id: "sim-kbtn-contact", text: shareLabel, kind: "request_contact", style: "primary" },
-              ],
-            },
             {
               id: "sim-kbrow-cancel",
               buttons: [{ id: "sim-kbtn-cancel", text: cancelLabel, kind: "text", style: "default" }],

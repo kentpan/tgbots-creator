@@ -1,5 +1,6 @@
 import { type Bot, type MiddlewareFn } from "grammy";
 import type { InlineKeyboardMarkup } from "grammy/types";
+import { buildConversationStorage } from "../session-storage";
 import {
   conversations,
   createConversation,
@@ -7,7 +8,12 @@ import {
   type ConversationFlavor,
 } from "@grammyjs/conversations";
 import type { BotContext } from "../context";
-import { getTgApiBotUser, getTgApiUnlock, saveTgApiBotUser } from "@/database/operations";
+import {
+  consumeTgApiUnlock,
+  getTgApiBotUser,
+  getTgApiUnlock,
+  saveTgApiBotUser,
+} from "@/database/operations";
 import {
   countCustomKeyboardStats,
   platformKeyboard,
@@ -45,6 +51,7 @@ import {
 import {
   briefError,
   buildAppResultHTML,
+  classifyTgApiFlowError,
   extractPhoneNumber,
   extractTgWebLoginCode,
 } from "@/services/tgapi-flow-text";
@@ -170,11 +177,26 @@ const COMMAND_FUNC_MAP: Record<string, string> = {
  * 注册自定义键盘对话流程（TGAPI customKeyboard 模式专用）：
  * conversations 中间件 + 对话体 + /start 入口 + 私聊消息兜底进入。
  */
-export function registerTgApiConversation(bot: Bot<BotContext>, deps: TgApiConversationDeps): void {
+export async function registerTgApiConversation(bot: Bot<BotContext>, deps: TgApiConversationDeps): Promise<void> {
+  // v2.3.1 关键修复：conversations 默认用模块级内存 Map 存对话状态。Cloudflare
+  // Webhook（无常驻进程）下，手机号→发码在同一请求完成，但用户输入登录码是下一次
+  // 请求/另一个 isolate → 内存状态丢失 → 对话未命中 → 登录码被兜底 handler 当普通
+  // 消息重开对话 → 永远不走 verify-code（用户看到「输入登录码没反应」）。
+  // 这里注入与 session 同源的持久化 storage（D1/R2/S3/sqlite），跨请求恢复对话。
+  let convStorage: unknown;
+  try {
+    const built = await buildConversationStorage(deps.botId);
+    if (built) {
+      convStorage = built.storage;
+      console.log(`TGAPI bot #${deps.botId} conversation storage 已持久化: ${built.detail}`);
+    }
+  } catch (error) {
+    console.warn(`TGAPI bot #${deps.botId} conversation storage 构建失败, 退化为内存:`, error);
+  }
   // conversations 中间件会为 ctx 附加 ConversationFlavor（.conversation）；
   // Bot<BotContext> 的 use 形参不含该 flavor（运行时由插件注入）—— 类型上按官方
   // 自定义上下文模式做显式泛型 + 收窄（其余处理器仍使用全局 BotContext 类型）。
-  bot.use(conversations<BotContext, ConvCtx>() as unknown as MiddlewareFn<BotContext>);
+  bot.use(conversations<BotContext, ConvCtx>(convStorage ? { storage: convStorage as never } : undefined) as unknown as MiddlewareFn<BotContext>);
   bot.use(
     createConversation<BotContext, ConvCtx>(
       (conversation, ctx) => tgapiMainFlow(conversation, ctx, deps),
@@ -578,14 +600,10 @@ async function tgapiMainFlow(
     entry: FlowCtx,
     templates: { success?: MenuTgApiResponse; fail?: MenuTgApiResponse } | undefined,
   ): Promise<StepResult> => {
-    // 1. 已创建检测
-    const existing = await conversation.external(() => getTgApiBotUser(botId, userId));
-    if (existing?.appId) {
-      await replyTemplate(entry, undefined, texts().alreadyCreated);
-      return "done";
-    }
+    // v3.0.7：不再因 tgapi_bot_users 已有 API 而拦截。用户再次申请时门禁层会重新要求解锁，
+    // 成功后再次回读同一个 api_id/api_hash，也算一次成功申请。
 
-    // 2. APP 参数：键盘预配置 > 管理端默认；平台按确定值提交（对话体内不做随机，
+    // APP 参数：键盘预配置 > 管理端默认；平台按确定值提交（对话体内不做随机，
     //    否则 conversations 重放时平台会变，用户「设置平台」的预配置也会失效）
     const prefTitle =
       ((await conversation.external((outside) => outside.session.tgapiPrefTitle)) ?? "").trim();
@@ -608,16 +626,19 @@ async function tgapiMainFlow(
         `${prefPlatform ? " (preset)" : " (default)"}`,
     );
 
-    // 3. 手机号：request_contact 授权共享（Keyboard#requestContact）或手输国际格式
+    // 3. 手机号：服务端前置校验国际格式；本地失败 + API 返回 Invalid phone number 共最多 3 次
     let phone = "";
-    let requestingPhone = true;
-    while (requestingPhone) {
-      const shareLabel = texts().shareContactLabel;
+    let phoneAttempts = 0;
+    let sentCodeOk: Awaited<ReturnType<typeof requestTgCodeGetRandomHashSafe>> | null = null;
+    const phoneExhaustedText =
+      `${texts().invalidPhoneFormat}\n\n已连续 3 次手机号格式错误，请发送 /start 重新开始。`;
+    while (!phone) {
       const cancelLabel = texts().cancelLabel;
       await entry.reply(texts().askPhone, {
         parse_mode: "HTML",
-        reply_markup: requestContactKeyboard(shareLabel, cancelLabel),
+        reply_markup: requestContactKeyboard(texts().shareContactLabel, cancelLabel),
       });
+      let candidate: string | null = null;
       while (true) {
         const evt = await conversation.wait();
         lang = langOf(evt);
@@ -628,31 +649,43 @@ async function tgapiMainFlow(
           await sendMenu(evt);
           return "done";
         }
-        const candidate = extractPhoneNumber(evt.msg?.text ?? "", evt.msg?.entities, contactPhone);
-        if (!candidate) {
-          await evt.reply(texts().invalidPhone, { parse_mode: "HTML" });
-          continue;
+        candidate = extractPhoneNumber(evt.msg?.text ?? "", evt.msg?.entities, contactPhone);
+        if (candidate) break;
+        phoneAttempts += 1;
+        if (phoneAttempts >= 3) {
+          await evt.reply(phoneExhaustedText, { parse_mode: "HTML" });
+          return "done";
         }
-        if (!candidate.startsWith("+")) {
-          // v2.2.8：非 + 开头 = 本地格式校验拦截（不发起真实 requestLoginCode 请求）
-          await evt.reply(texts().invalidPhoneFormat, { parse_mode: "HTML" });
-          continue;
-        }
-        phone = candidate;
-        requestingPhone = false;
-        break;
+        await evt.reply(texts().invalidPhoneFormat, { parse_mode: "HTML" });
       }
-    }
+      phone = candidate;
 
-    // 4. 发登录码（只发一次）→ 受理登录码 → 登录 → 抓取/创建 APP → 结果
-    const sentCode = await conversation.external(() => requestTgCodeGetRandomHashSafe(phone));
-    if (!sentCode.ok) {
-      // 详细失败状态（v2.2.5）：被风控限制 24h / 手机号无效 / 网络失败等原因随提示下发，
-      // 并随主键盘重新显示（用户可直接重试其它功能）
-      await ctx.reply(sys().requestLoginCodeFail(sentCode.error));
-      await sendMenu(ctx);
-      return "done";
+      // 4. 发登录码：API 判定手机号无效也算一次格式错误，可重新输入（总次数 ≤3）
+      const sentCode = await conversation.external(() => requestTgCodeGetRandomHashSafe(phone));
+      if (!sentCode.ok) {
+        const kind = classifyTgApiFlowError(sentCode.error);
+        if (kind === "phone-invalid") {
+          phoneAttempts += 1;
+          phone = "";
+          if (phoneAttempts >= 3) {
+            await ctx.reply(phoneExhaustedText, { parse_mode: "HTML" });
+            return "done";
+          }
+          continue;
+        }
+        await ctx.reply(
+          kind === "rate-limited" ? sys().requestCodeRejected24h : sys().requestLoginCodeFail(briefError(sentCode.error)),
+        );
+        await sendMenu(ctx);
+        return "done";
+      }
+      // 发送成功，重置计数（后续登录码错误不属于手机号重试）
+      phoneAttempts = 0;
+      sentCodeOk = sentCode;
+      break;
     }
+    if (!sentCodeOk || !sentCodeOk.ok) return "done";
+    const sentCode = sentCodeOk;
     const randomHash = sentCode.hash;
     const applyTransport = sentCode.transport;
     await ctx.reply(texts().afterRecvdCode, {
@@ -674,7 +707,8 @@ async function tgapiMainFlow(
         lang = langOf(evt);
         if (isRestart(evt)) return { kind: "restart" };
         const rawText = evt.msg?.text ?? evt.msg?.caption ?? "";
-        const extracted = extractTgWebLoginCode(rawText);
+        const codeEntities = evt.msg?.entities ?? evt.msg?.caption_entities;
+        const extracted = extractTgWebLoginCode(rawText, codeEntities);
         console.log(
           `TGAPI bot #${botId} conversation login code message: user ${from.id} ` +
             `forwarded=${evt.message?.forward_origin ? "yes" : "no"} ` +
@@ -692,9 +726,14 @@ async function tgapiMainFlow(
     const { evt: codeEvt, code: providedCode } = codeInput;
 
     const progress = await codeEvt.reply(texts().beforeSuccLogin);
-    const editProgress = async (text: string, parseHtml: boolean): Promise<void> => {
+    const editProgress = async (
+      text: string,
+      parseHtml: boolean,
+      replyMarkup?: unknown,
+    ): Promise<void> => {
       await codeEvt.api.editMessageText(chatId, progress.message_id, text, {
         ...(parseHtml ? { parse_mode: "HTML" } : {}),
+        ...(replyMarkup ? { reply_markup: replyMarkup as never } : {}),
         link_preview_options: { is_disabled: true },
       });
     };
@@ -703,15 +742,13 @@ async function tgapiMainFlow(
       loginStepGetStelCookieSafe(phone, randomHash, providedCode, applyTransport),
     );
     if (!login.ok) {
-      // 登录被拒：只编辑进度消息，避免“错误详情 + 失败模板”重复发送两条相同错误。
-      const failRaw = slotText(templates?.fail, lang);
-      const failureText = renderMenuTemplate(failRaw || texts().loginRejected, {
-        ...varsFromContext(codeEvt),
-        error: login.error,
-      });
-      await editProgress(failureText, Boolean(failRaw));
+      // v3.0.7：用户侧只回两种固定文案。接口原文只进日志，不再回显。
+      const kind = classifyTgApiFlowError(login.error);
+      const failureText =
+        kind === "rate-limited" ? sys().requestCodeRejected24h : texts().invalidCode;
+      await editProgress(failureText, false);
       console.log(
-        `TGAPI bot #${botId} conversation login rejected: user ${from.id} reason=${login.error.slice(0, 120)}`,
+        `TGAPI bot #${botId} conversation login rejected: user ${from.id} kind=${kind} reason=${login.error.slice(0, 120)}`,
       );
       return "done";
     }
@@ -734,12 +771,14 @@ async function tgapiMainFlow(
         }, activeTransport),
       );
       if (!created.ok) {
-        const failRaw = slotText(templates?.fail, lang);
-        const failureText = renderMenuTemplate(failRaw || texts().erredPage, {
-          ...varsFromContext(codeEvt),
-          error: created.error,
-        });
-        await editProgress(failureText, Boolean(failRaw));
+        const kind = classifyTgApiFlowError(created.error);
+        await editProgress(
+          kind === "rate-limited" ? sys().requestCodeRejected24h : texts().erredPage,
+          false,
+        );
+        console.log(
+          `TGAPI bot #${botId} conversation create failed: user ${from.id} kind=${kind} reason=${created.error.slice(0, 120)}`,
+        );
         return "done";
       }
       scraped = created.result;
@@ -757,26 +796,15 @@ async function tgapiMainFlow(
           appHash: info.apiHash,
         }),
       );
-      const resultHtml =
-        buildAppResultHTML(phone, info) + (cfg.footerText ? `\n\n${cfg.footerText}` : "");
-      await editProgress(resultHtml, true);
-      // 收尾单条消息：成功模板（配置时）或主键盘菜单消息，随主键盘一并重新显示
-      const successRaw = slotText(templates?.success, lang);
-      if (successRaw) {
-        await codeEvt.reply(
-          renderMenuTemplate(successRaw, {
-            ...varsFromContext(codeEvt),
-            phone,
-            api_id: info.appId,
-            api_hash: info.apiHash,
-          }),
-          { reply_markup: mainMarkup },
-        );
-      } else {
-        await codeEvt.reply(texts().start, { parse_mode: "HTML", reply_markup: mainMarkup });
-      }
+      // 每次门禁解锁只允许成功申请一次：成功后立即消费解锁记录，再次申请必须重新验证。
+      // 无论解锁来自 TGAPI 门禁还是通用门禁 composer，都按 bot+user 消费同一张台账。
+      const unlockConsumed = await conversation.external(() =>
+        consumeTgApiUnlock(botId, userId),
+      );
+      // 唯一成功消息 = 固定四行；主键盘直接挂在这条消息上，不再追加 start/模板消息。
+      await editProgress(buildAppResultHTML(phone, info), true, mainMarkup);
       console.log(
-        `TGAPI bot #${botId} conversation app credentials delivered: user ${from.id} app_id=${info.appId}`,
+        `TGAPI bot #${botId} conversation app credentials delivered: user ${from.id} app_id=${info.appId} unlock_consumed=${unlockConsumed}`,
       );
     } else {
       // 抓取/创建失败只更新进度消息一次，避免再次发送相同失败提示。

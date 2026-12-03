@@ -259,7 +259,7 @@ export async function resolveEffectiveSessionBackend(single?: string): Promise<S
 // SQLite 适配器（主库 bot_sessions 表）
 // ---------------------------------------------------------------------------
 
-interface StorageAdapterLike {
+export interface StorageAdapterLike {
   /** key 由调用方编码（grammY 默认 chat id；建议带 bot 前缀隔离多 bot 会话） */
   read(key: string): Promise<unknown | undefined>;
   write(key: string, value: unknown): Promise<void>;
@@ -611,10 +611,6 @@ function resolveR2Binding(): unknown | null {
 // 工厂：解析后端 → grammY StorageAdapter（null = 内存默认）
 // ---------------------------------------------------------------------------
 
-const globalForAdapter = globalThis as unknown as {
-  tguardSessionAdapter?: { backend: SessionStorageBackend; key: string; adapter: StorageAdapterLike };
-};
-
 export interface SessionStorageResolution {
   backend: SessionStorageBackend;
   /** null = 使用 grammY 内存默认 */
@@ -691,27 +687,19 @@ function createR2BindingAdapter(binding: unknown): StorageAdapterLike {
 }
 
 /**
- * 解析生效的 session 存储（带全局缓存；配置 hash 变化时重建）
+ * 解析生效的 session 存储。
+ *
+ * 不使用 globalThis 上的可变 adapter 缓存：多个机器人 / 多种 backend 在同一进程
+ * （或不同 isolate 复用模块）并发调用时，全局单槽缓存会互相覆盖，导致一个 bot
+ * 的 session 被另一个 bot 的 adapter 读写。这里每次按当前 backend 独立构造，
+ * 用户隔离交给 grammY 的 session key（bot 命名空间 + chat id），adapter 本身无状态。
  */
 export async function resolveSessionStorage(single?: string): Promise<SessionStorageResolution> {
   const backend = await resolveEffectiveSessionBackend(single);
   if (backend === "memory") {
     return { backend, adapter: null, detail: "内存（重启后丢失）" };
   }
-  const configHash = JSON.stringify({
-    d1: await getD1Config(),
-    r2: await getR2Config(),
-    s3: await getS3Config(),
-  });
-  const cached = globalForAdapter.tguardSessionAdapter;
-  if (cached && cached.backend === backend && cached.key === configHash) {
-    return { backend, adapter: cached.adapter, detail: "cached" };
-  }
-  const resolution = await createSessionAdapter(backend);
-  if (resolution.adapter) {
-    globalForAdapter.tguardSessionAdapter = { backend, key: configHash, adapter: resolution.adapter };
-  }
-  return resolution;
+  return createSessionAdapter(backend);
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +719,8 @@ export interface BotSessionData {
   tgapi?: {
     state: "phone" | "code" | "prefTitle" | "prefDesc";
     phone?: string;
+    /** 手机号格式错误重试计数（本地校验 + API 返回 Invalid phone number 都计入，最多 3 次） */
+    phoneAttempts?: number;
     randomHash?: string;
     /** 申请开始时选定的传输通道；代理 cookies 在输入验证码前必须留在服务端会话内。 */
     transport?: import("@/services/tgapi-apply-transport").TgApiFlowTransport;
@@ -800,7 +790,7 @@ export async function buildSessionMiddleware(single?: string, namespace?: string
     // namespace 由 createMenuBot 注入 bot:<id>；主机器人不传 namespace，保留旧 key 兼容性。
     ...(namespace
       ? {
-          getSessionKey: (ctx: BotContext) => {
+          getSessionKey: (ctx: Omit<BotContext, "session">) => {
             const key = ctx.chat?.id ?? ctx.from?.id;
             return key === undefined ? undefined : `${namespace}:${key}`;
           },
@@ -813,6 +803,70 @@ export async function buildSessionMiddleware(single?: string, namespace?: string
   return {
     middleware: session<BotSessionData, BotContext>(sessionOptions),
     resolution,
+  };
+}
+
+/**
+ * 为 @grammyjs/conversations 提供持久化 storage（v2.3.1 关键修复）。
+ *
+ * 背景：conversations 插件默认用模块级内存 Map 存对话状态。Cloudflare Pages
+ * Webhook 是无常驻进程的 serverless：手机号与发登录码在同一次请求内完成（所以
+ * 用户能收到码），但用户输入登录码是**下一次请求/另一个 isolate**，内存 Map 为空
+ * → 对话未命中 → 兜底 handler 当成普通消息重开对话 → 永远不走 login/verify-code。
+ * 这就是「收到码后输入没反应、后台无 API 请求」的根本原因。
+ *
+ * 修复：复用与 session 相同的持久化后端（D1/R2/S3/sqlite），给 conversations
+ * 传 { type: "key", adapter, getStorageKey }，key 加 `conv:<botId>:` 前缀与
+ * session 数据隔离，保证跨请求/跨 isolate 恢复对话状态。
+ *
+ * 返回 null 表示后端是 memory（无持久化）：此时退化为旧行为，并打显式警告。
+ */
+export async function buildConversationStorage(
+  botId: bigint,
+  single?: string,
+): Promise<{ storage: unknown; detail: string } | null> {
+  // 强制 d1：conversation 状态持久化是功能正确性硬需求，不能让全局
+  // `bot.session_storage=memory`（当前线上值）把它退化掉。Cloudflare Pages 部署
+  // 必定注入 D1 binding（globalThis.DATABASE）；传 single="d1" 会绕过全局 memory
+  // 设置直接走 D1 binding。若 D1 完全不可用（无 binding 且无 REST 凭据），
+  // 依次尝试 r2 binding → sqlite（本地），最大限度保证跨请求状态不丢。
+  // 直接用 createSessionAdapter 独立构造，不与 session adapter 共用任何全局槽位。
+  const preferred = (single ?? "d1") as SessionStorageBackend;
+  let resolution = await createSessionAdapter(preferred);
+  if (!resolution.adapter) {
+    for (const fb of ["r2", "sqlite"] as SessionStorageBackend[]) {
+      if (fb === preferred) continue;
+      const fallback = await createSessionAdapter(fb);
+      if (fallback.adapter) {
+        resolution = fallback;
+        break;
+      }
+    }
+  }
+  if (!resolution.adapter) {
+    console.warn(
+      `[TGAPI] conversation storage 无持久化后端(backend=${resolution.backend}, detail=${resolution.detail})。` +
+        `Cloudflare Webhook 下「输入登录码后无反应」会出现：请确认 D1 binding 已注入。`,
+    );
+    return null;
+  }
+  const adapter = resolution.adapter;
+  const prefix = `conv:${botId}:`;
+  return {
+    detail: resolution.detail,
+    storage: {
+      type: "key" as const,
+      version: 1,
+      prefix,
+      getStorageKey: (ctx: BotContext) => {
+        const key = ctx.chat?.id ?? ctx.from?.id;
+        return key === undefined ? undefined : String(key);
+      },
+      // conversations 插件已经把 prefix 拼到 key 上（见 storage.js: prefix + getStorageKey），
+      // 这里不能再拼一次，否则实际 key 会变成 conv:<bot>:conv:<bot>:<chat>，
+      // 跨请求恢复不到同一条会话，仍然表现为「输入登录码后无反应」。
+      adapter,
+    },
   };
 }
 

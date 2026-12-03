@@ -116,7 +116,15 @@ function formatTimeFull(iso: string): string {
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
-  const payload = (await res.json()) as { ok: boolean; error?: string; data?: T };
+  const raw = await res.text();
+  let payload: { ok: boolean; error?: string; data?: T };
+  try {
+    payload = JSON.parse(raw) as { ok: boolean; error?: string; data?: T };
+  } catch {
+    // 服务端返回了非 JSON（如网关/运行时错误 HTML 页）——给出明确中文提示，
+    // 绝不再向用户抛 "Unexpected token '<' ... is not valid JSON" 这类原始解析错误
+    throw new Error(`云端备份存储未配置或服务异常 (HTTP ${res.status})，请检查存储配置后重试`);
+  }
   if (!payload.ok || payload.data === undefined) {
     throw new Error(payload.error || `请求失败 (HTTP ${res.status})`);
   }
@@ -197,12 +205,17 @@ export function BackupClient() {
   }, []);
 
   const loadBackups = useCallback(async () => {
-    const data = await requestJson<{ driver: string; storage: string; items: BackupObjectInfo[] }>(
-      "/api/admin/backup/list",
-    );
+    const data = await requestJson<{
+      driver: string;
+      storage: string;
+      items: BackupObjectInfo[];
+      storage_error?: string;
+    }>("/api/admin/backup/list");
     if (!mountedRef.current) return;
     setBackups(data.items);
     if (data.storage) setStorage(data.storage);
+    // 存储未配置：由顶部黄色横幅统一明确提示，列表静默置空，不再重复 toast 报错
+    if (data.storage_error) setStorageError(data.storage_error);
   }, []);
 
   const reloadAll = useCallback(async () => {
@@ -457,7 +470,7 @@ export function BackupClient() {
           <div className="flex items-start gap-2">
             <AlertTriangle className="mt-0.5 h-4 w-4 text-amber-500" />
             <div>
-              <p className="font-medium text-amber-700 dark:text-amber-300">云端备份存储未就绪</p>
+              <p className="font-medium text-amber-700 dark:text-amber-300">云端备份存储未配置</p>
               <p className="mt-1 text-amber-600 dark:text-amber-400">{storageError}</p>
               <p className="mt-1 text-amber-600 dark:text-amber-400">
                 本地 Node 部署自动回落 db-snapshots/backups/; Cloudflare 部署需在 wrangler.toml 配置 R2 绑定 BACKUP_R2。

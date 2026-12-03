@@ -86,12 +86,39 @@ export interface SyncActionResult {
   note?: string | null;
 }
 
-/** 将 Telegram API 错误翻译为可读中文（网络不可达 / 超时 / Bot API 业务错误） */
+/**
+ * 将 Telegram API 错误翻译为可读中文（网络不可达 / 超时 / Bot API 业务错误）。
+ *
+ * 本函数是全站 catch 块的最后一环（管理端错误提示全部经此产出），必须**永不抛错**：
+ * 一旦它自身抛错（例如代理返回 {"ok":false,"error":"unknown_route"} 这类非标准
+ * 错误体导致 GrammyError.description 缺失、或出站诊断字段不完整），catch 块会
+ * 二次抛错 → HTTP 500 而不是可读的错误提示。
+ * 因此内部全程用字符串兜底，并在最外层包一层 try/catch 兜底。
+ */
 export function describeSyncError(error: unknown): string {
-  if (error instanceof GrammyError) {
-    return describeTelegramError(error) ?? `Telegram API 错误：${error.description}`;
+  try {
+    return describeSyncErrorInner(error);
+  } catch {
+    if (error instanceof Error) return error.message || error.name || "Telegram API 调用失败";
+    return String(error ?? "Telegram API 调用失败");
   }
-  const raw = error instanceof Error ? error.message : String(error);
+}
+
+function describeSyncErrorInner(error: unknown): string {
+  if (error instanceof GrammyError) {
+    // 代理/网关返回 {"ok":false,"error":"..."}（无 error_code/description）等非标准
+    // 错误体时，grammY 构造的 GrammyError.description 为 undefined —— 必须兜底，
+    // 并提示「响应非 Telegram 标准 API 错误」，帮助定位代理配置/链路问题。
+    const description = String(error.description ?? "").trim();
+    if (description) {
+      return describeTelegramError(error) ?? `Telegram API 错误：${description}`;
+    }
+    const hint = String(error.message ?? "")
+      .replace(/\s*\(undefined:\s*undefined\)\s*$/, "")
+      .trim();
+    return `Telegram API 返回了非标准错误响应（可能为代理/网关拦截或路径配置错误）：${hint || "响应体缺少 error_code/description"}`;
+  }
+  const raw = error instanceof Error ? String(error.message ?? "") : String(error ?? "");
   const lowered = raw.toLowerCase();
   let message: string;
   if (lowered.includes("timeout") || lowered.includes("abort")) {
@@ -128,17 +155,17 @@ function extractOutboundDiagnostics(error: unknown): TgOutboundDiagnostics | nul
 
 /** 出站诊断 → 紧凑可读文本（例：【出站诊断 runtime=edge/workerk target=https://api.telegram.org 直连(0.2s): Network connection lost. → 代理(8.1s): ...】） */
 function formatOutboundDiagnostics(diagnostics: TgOutboundDiagnostics): string {
-  const attempts = diagnostics.attempts
+  const attempts = (Array.isArray(diagnostics.attempts) ? diagnostics.attempts : [])
     .map(
       (attempt) =>
-        `${attempt.path}(${(attempt.ms / 1000).toFixed(1)}s${attempt.error ? `: ${attempt.error}` : ""})`,
+        `${String(attempt.path ?? "?")}(${((Number(attempt.ms) || 0) / 1000).toFixed(1)}s${attempt.error ? `: ${attempt.error}` : ""})`,
     )
     .join(" → ");
   const parts = [
     `runtime=${diagnostics.runtime}`,
     diagnostics.userAgent ? `ua=${diagnostics.userAgent}` : null,
     `target=${diagnostics.targetOrigin}`,
-    `总耗时${(diagnostics.elapsedMs / 1000).toFixed(1)}s`,
+    `总耗时${((Number(diagnostics.elapsedMs) || 0) / 1000).toFixed(1)}s`,
     attempts ? `尝试: ${attempts}` : null,
   ].filter(Boolean);
   return `【出站诊断 ${parts.join(" | ")}】`;

@@ -5,6 +5,7 @@ import { StatelessQuestion } from "@grammyjs/stateless-question";
 import type { BotContext } from "../context";
 import { htmlEscape } from "@/utils/html";
 import {
+  consumeTgApiUnlock,
   getGroupSettings,
   getTgApiBotUser,
   getTgApiUnlock,
@@ -31,6 +32,7 @@ import {
   renderTgApiTextTemplate,
   resolveTgApiTexts,
   tgApiInterfaceMode,
+  TGAPI_APP_PLATFORMS,
   TGAPI_SYSTEM_TEXTS,
   type TgApiBotConfig,
   type TgApiLang,
@@ -45,6 +47,7 @@ import {
 import {
   briefError,
   buildAppResultHTML,
+  classifyTgApiFlowError,
   extractPhoneNumber,
   extractTgWebLoginCode,
 } from "@/services/tgapi-flow-text";
@@ -225,7 +228,7 @@ export async function registerTgApiHandlers(
   // 生效条件 = 键盘模式 && 键盘配置非空（空键盘回落内嵌按钮）。
   // ---------------------------------------------------------------------------
   if (keyboardEnabled && tgApiInterfaceMode(cfg) === "keyboard" && cfg.customKeyboard) {
-    registerTgApiConversation(bot, { cfg, botId, keyboard: cfg.customKeyboard, registry, feature: options.feature });
+    await registerTgApiConversation(bot, { cfg, botId, keyboard: cfg.customKeyboard, registry, feature: options.feature });
     // 加群申请自动通过（与内嵌模式同一能力，对话模式下仍需生效）
     bot.on("chat_join_request", async (ctx) => {
       const joinRequest = ctx.chatJoinRequest;
@@ -469,24 +472,9 @@ export async function registerTgApiHandlers(
     const from = ctx.from;
     if (!from || from.is_bot) return;
     const texts = resolveTgApiTexts(cfg, lang);
-    // 1. 已创建检测（解锁门禁前）
-    const botUser = await getTgApiBotUser(botId, BigInt(from.id));
-    if (botUser?.appId) {
-      await ctx.reply(renderMenuTemplate(texts.alreadyCreated, varsFromContext(ctx)), {
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: lang === "zh" ? "💎 我的API" : "💎 My API",
-                callback_data: `${TGAPI_FUNC_CALLBACK_PREFIX}my`,
-              },
-            ],
-          ],
-        } satisfies InlineKeyboardMarkup,
-      });
-      return;
-    }
-    // 2. 解锁门禁（每按钮可选；解锁一次永久有效）—— 唯一门禁提示，不再叠加输入提示
+    // v3.0.7：不再因已有 API 台账拦截；再次申请时门禁层会重新要求解锁，
+    // 成功后回读同一 api_id/api_hash，同样算一次成功申请。
+    // 1. 解锁门禁（每按钮可选；解锁只允许成功申请一次）—— 唯一门禁提示，不再叠加输入提示
     if (unlockRequired && !(await getTgApiUnlock(botId, BigInt(from.id)))) {
       const sys = TGAPI_SYSTEM_TEXTS[lang];
       if (cfg.unlockMode === "captcha") {
@@ -722,14 +710,22 @@ export async function registerTgApiHandlers(
       ctx.message?.entities,
       contactPhone,
     );
-    if (!phone) {
-      // 原实现：无法提取手机号 → IN_VALID_PHNO_PVDED，停留 INPUT_PHONE_NUMBER
-      await ctx.reply(texts.invalidPhone, { parse_mode: "HTML" });
-      return;
-    }
-    if (!phone.startsWith("+")) {
-      // v2.2.8：非 + 开头 = 本地格式校验拦截（不发起真实 requestLoginCode 请求）
+    const attempts = (ctx.session.tgapi?.phoneAttempts ?? 0) + 1;
+    const exhaustedText =
+      `${texts.invalidPhoneFormat}\n\n已连续 3 次手机号格式错误，请发送 /start 重新开始。`;
+    const notePhoneFailure = async (): Promise<boolean> => {
+      ctx.session.tgapi = { ...ctx.session.tgapi, state: "phone", phoneAttempts: attempts };
+      if (attempts >= 3) {
+        await ctx.reply(exhaustedText, { parse_mode: "HTML" });
+        ctx.session.tgapi = undefined;
+        return false;
+      }
       await ctx.reply(texts.invalidPhoneFormat, { parse_mode: "HTML" });
+      return false;
+    };
+    if (!phone) {
+      // 本地前置校验失败：不发起任何 API 请求。
+      await notePhoneFailure();
       return;
     }
     try {
@@ -738,6 +734,7 @@ export async function registerTgApiHandlers(
         ...ctx.session.tgapi,
         state: "code",
         phone,
+        phoneAttempts: 0,
         randomHash: sent.randomHash,
         transport: sent.transport,
       };
@@ -750,7 +747,16 @@ export async function registerTgApiHandlers(
         `TGAPI bot #${botId} send_password failed: user ${from.id} phone=${phone.slice(0, 6)}****:`,
         error,
       );
-      await ctx.reply(sys.requestLoginCodeFail(briefError(error)));
+      const kind = classifyTgApiFlowError(error);
+      if (kind === "phone-invalid") {
+        await notePhoneFailure();
+        return;
+      }
+      await ctx.reply(
+        kind === "rate-limited"
+          ? sys.requestCodeRejected24h
+          : sys.requestLoginCodeFail(briefError(error)),
+      );
     }
   }
 
@@ -777,7 +783,8 @@ export async function registerTgApiHandlers(
       });
     };
 
-    const providedCode = extractTgWebLoginCode(messageText);
+    const codeEntities = ctx.message?.entities ?? ctx.message?.caption_entities;
+    const providedCode = extractTgWebLoginCode(messageText, codeEntities);
     // v2.1.8：记录消息来源（是否转发）与提取结果，验证「直接转发服务通知消息可正确提取验证码」
     console.log(
       `TGAPI bot #${botId} login code message received: user ${from.id} forwarded=${ctx.message?.forward_origin ? "yes" : "no"} extracted=${providedCode ? "yes" : "no"}`,
@@ -797,12 +804,15 @@ export async function registerTgApiHandlers(
         flow.transport ?? { mode: "direct" },
       );
       if (!login.ok) {
-        // 原实现：把 my.telegram.org 的错误原文原样 edit 给用户，会话结束
-        // 进度消息已显示唯一失败结果，不再额外发送同内容的失败模板。
-        await editProgress(login.error || texts.erredPage, false);
+        // v3.0.7：用户侧只回两种固定文案；接口原文只进日志。
+        const kind = classifyTgApiFlowError(login.error);
+        await editProgress(
+          kind === "rate-limited" ? sys.requestCodeRejected24h : texts.invalidCode,
+          false,
+        );
         ctx.session.tgapi = undefined;
         console.log(
-          `TGAPI bot #${botId} my.telegram.org login rejected: user ${from.id} reason=${login.error.slice(0, 120)}`,
+          `TGAPI bot #${botId} my.telegram.org login rejected: user ${from.id} kind=${kind} reason=${login.error.slice(0, 120)}`,
         );
         return;
       }
@@ -863,44 +873,32 @@ export async function registerTgApiHandlers(
           appId: scraped.info.appId,
           appHash: scraped.info.apiHash,
         });
-        // v2.1.10：footer 留空 = 不附加任何署名（不再默认拼接原项目作者推广文案）
-        const resultHtml =
-          buildAppResultHTML(flow.phone, scraped.info) +
-          (cfg.footerText ? `\n\n${cfg.footerText}` : "");
-        await editProgress(resultHtml, true);
-        // v2.1.16 指令消息槽位：按钮配置了成功消息模板时追加发送（{{phone}}/{{api_id}}/{{api_hash}}）
-        const successTemplate = flow.pendingSuccess;
-        if (successTemplate) {
-          const primary = (lang === "zh" ? successTemplate.zh : successTemplate.en).trim();
-          const successRaw = primary || (lang === "zh" ? successTemplate.en : successTemplate.zh).trim();
-          if (successRaw) {
-            await ctx.reply(
-              renderMenuTemplate(successRaw, {
-                ...varsFromContext(ctx),
-                phone: flow.phone,
-                api_id: scraped.info.appId,
-                api_hash: scraped.info.apiHash,
-              }),
-            );
-          }
-        }
+        // 每次门禁解锁只允许成功申请一次：无论解锁来自 TGAPI 门禁还是通用门禁，都消费同一台账。
+        const unlockConsumed = await consumeTgApiUnlock(botId, BigInt(from.id));
+        // 唯一成功消息 = 固定四行；不附加 footer / 成功模板。
+        await editProgress(buildAppResultHTML(flow.phone, scraped.info), true);
         console.log(
-          `TGAPI bot #${botId} app credentials delivered: user ${from.id} app_id=${scraped.info.appId}`,
+          `TGAPI bot #${botId} app credentials delivered: user ${from.id} app_id=${scraped.info.appId} unlock_consumed=${unlockConsumed}`,
         );
       } else {
-        const failReason = createError || "APP 抓取/创建失败（my.telegram.org 页面不可用）";
-        await editProgress(`${texts.erredPage}\n\n${failReason}`, false);
+        const kind = classifyTgApiFlowError(createError);
+        await editProgress(
+          kind === "rate-limited" ? sys.requestCodeRejected24h : texts.erredPage,
+          false,
+        );
+        console.log(
+          `TGAPI bot #${botId} app create failed: user ${from.id} kind=${kind} reason=${createError.slice(0, 120)}`,
+        );
       }
     } catch (error) {
       console.error(`TGAPI bot #${botId} login/scrape pipeline failed: user ${from.id}:`, error);
-      const brief = briefError(error);
+      const kind = classifyTgApiFlowError(error);
       await editProgress(
-        `${sys.pipelineFail(brief)}\n\n${texts.erredPage}`,
+        kind === "rate-limited" ? sys.requestCodeRejected24h : texts.erredPage,
         false,
       );
     }
-    // 原实现：ConversationHandler.END（无论成败，登录码状态一律终结；
-    // 解锁状态不受影响 —— 同一用户后续再次申请无需再次解锁）
+    // ConversationHandler.END：登录码状态一律终结；门禁解锁已在成功分支消费掉。
     ctx.session.tgapi = undefined;
   }
 

@@ -37,6 +37,14 @@ const nextConfig: NextConfig = {
   },
   reactStrictMode: false,
   experimental: {
+    // 关闭构建期"安全升级"交互菜单（Next 16.4 的 agentUpgrade nudge）：
+    // 菜单在非 TTY(脚本/CI/后台任务)环境下会挂起等待按键，直接卡死构建。
+    agentUpgrade: false,
+    // 关闭 Turbopack 构建持久缓存（默认开启）：持久缓存在 .next/cache/turbopack
+    // 内建 SQLite（CURRENT/WAL rename 链），在 WorkBuddy/CI 等受管沙箱里
+    // rename 会被拒（Operation not permitted, os error 1）直接炸构建。
+    // 打包场景每次都是全量构建，关闭后零产物影响，仅重建不再增量加速。
+    turbopackFileSystemCacheForBuild: false,
     serverActions: {
       allowedOrigins: Array.from(
         new Set([

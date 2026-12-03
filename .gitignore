@@ -16,6 +16,7 @@ node_modules
 # next.js
 /.next/
 /out/
+/dist/
 
 # production
 /build
@@ -46,8 +47,10 @@ local-*
 *.log
 dev.log
 dev.out.log
-test
-prompt
+# 仅忽略仓库根目录下的临时 test/prompt 目录（不加斜杠会匹配任意层级，
+# 曾导致 src/app/api/admin/ai/providers/[id]/test 路由被静默忽略、测试接口 404）
+/test
+/prompt
 .wrangler/
 .workbuddy/
 server.log

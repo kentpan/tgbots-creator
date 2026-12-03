@@ -14,14 +14,71 @@ import type { TgAppInfo } from "@/services/my-telegram-org";
 import { htmlEscape } from "@/utils/html";
 
 /**
- * Telegram Web 登录码：严格从官方通知的英文 `login code:` 标签后提取。
- * 官方通知正文格式固定；不再尝试中文关键字、猜测裸码或校验码长，避免误提取。
+ * Telegram Web 登录码提取（v3.0.6：按官方固定通知收敛）。
+ *
+ * 官方消息只有两种有效输入：
+ *   1. 用户单独发登录码本身（从 Telegram 复制出来的那一小段）；
+ *   2. 用户转发 Telegram 官方通知全文。
+ *
+ * 截图里的登录码是绿色代码块，即 Telegram 消息实体 `code`（块级为 `pre`）。
+ * 转发会保留该实体，所以优先用实体切片提取，不依赖文案标签、不猜中文、不吃纯数字手输。
+ * 若用户把全文当纯文本粘贴（实体丢失），再按固定文案 `This is your login code:` 的下一行提取。
  */
-export function extractTgWebLoginCode(messageText: string): string | null {
-  // /im：大小写不敏感 + 多行模式；优先提取连续字母数字码，兼容标签后同一行的其它文本。
-  const match = messageText.match(/login code:\s*([a-zA-Z0-9]+|[^\r\n]+)/im);
-  const code = match?.[1]?.trim();
-  return code || null;
+const TG_WEB_LOGIN_NOTICE = "This is your login code:";
+const LOGIN_CODE_ENTITY_TYPES = new Set(["code", "pre"]);
+
+function normalizeLoginCodeToken(raw: string, strict = false): string | null {
+  const token = raw
+    .trim()
+    .replace(/^`+/, "")
+    .replace(/`+$/, "")
+    .trim();
+  // 官方码是一整段不含空格的 token；长度限制只为防止误吞整段正文。
+  if (!token || token.length < 4 || token.length > 64 || /\s/.test(token)) return null;
+  // 任何路径都不接受中文标签或冒号前缀。
+  if (/[：:]|[\u3400-\u9fff]/.test(token)) return null;
+  // 单独发送时按官方码字符集收紧，避免把「登录码：12345」这种手输当码。
+  if (strict && !/^[A-Za-z0-9_>+~=-]+$/.test(token)) return null;
+  return token;
+}
+
+function fromCodeEntities(text: string, entities: MessageEntity[] | undefined): string | null {
+  if (!entities?.length) return null;
+  for (const entity of entities) {
+    if (!LOGIN_CODE_ENTITY_TYPES.has(entity.type)) continue;
+    const token = normalizeLoginCodeToken(
+      text.slice(entity.offset, entity.offset + entity.length),
+    );
+    if (token) return token;
+  }
+  return null;
+}
+
+function fromFixedNoticeText(text: string): string | null {
+  const index = text.indexOf(TG_WEB_LOGIN_NOTICE);
+  if (index < 0) return null;
+  // 固定文案后紧跟的唯一一段就是码；同行或下一行都能取到。
+  const rest = text.slice(index + TG_WEB_LOGIN_NOTICE.length);
+  const inline = rest.match(/^\s*([^\s]+)/);
+  return inline?.[1] ? normalizeLoginCodeToken(inline[1]) : null;
+}
+
+export function extractTgWebLoginCode(
+  messageText: string,
+  entities?: MessageEntity[],
+): string | null {
+  const text = String(messageText ?? "").trim();
+  if (!text) return null;
+  // 1) 转发原文优先：用 Telegram 的 code/pre 实体精确定位绿色代码块里的码。
+  const fromEntity = fromCodeEntities(text, entities);
+  if (fromEntity) return fromEntity;
+  // 2) 全文纯文本粘贴（实体丢失）：只认官方固定文案，不做中文标签兼容。
+  const fromNotice = fromFixedNoticeText(text);
+  if (fromNotice) return fromNotice;
+  // 3) 单独发送登录码：必须是一整段 token；纯数字手输不再特殊兼容。
+  const standalone = normalizeLoginCodeToken(text, true);
+  if (!standalone || /^\d+$/.test(standalone)) return null;
+  return standalone;
 }
 
 /**
@@ -33,7 +90,10 @@ export function normalizeApplyPhone(raw: unknown): string | null {
     .trim()
     .replace(/[\s()-]/g, "");
   if (!/^\+?\d{7,15}$/.test(phone)) return null;
-  return phone.startsWith("+") ? phone : `+${phone}`;
+  const digits = phone.replace(/^\+/, "");
+  // E.164：国家代码不能以 0 开头，总位数 7-15。
+  if (!digits || digits.startsWith("0")) return null;
+  return `+${digits}`;
 }
 
 /**
@@ -58,40 +118,55 @@ export function extractPhoneNumber(
   }
   const fromContact = normalizeApplyPhone(contactPhone);
   if (fromContact) return fromContact;
-  return normalizeApplyPhone(messageText);
+  // 手输必须带 +；联系人卡片由 Telegram 提供，允许不带 + 的本地号码归一化。
+  const manual = String(messageText ?? "").trim();
+  if (!manual.startsWith("+")) return null;
+  return normalizeApplyPhone(manual);
 }
 
 /**
- * parse_to_meaning_ful_text 原样移植：把抓取结果组装为 Telegram HTML 消息。
- * 结构与原实现逐字一致（Phone Number / App Configuration / Available MTProto
- * Servers / Disclaimer），占位值做 HTML 转义（原实现未转义，这里只加固不改变结构）。
+ * 申请成功的唯一返回格式（v3.0.7：按需求收敛为四行，不再附加 MTProto/免责声明/footer）。
+ * 仍走 HTML parse_mode，仅做转义，视觉上就是纯文本四行。
  */
 export function buildAppResultHTML(phone: string, info: TgAppInfo): string {
-  return (
-    "<i>Phone Number</i>: " +
-    `<u>${htmlEscape(phone)}</u>` +
-    "\n\n" +
-    "<i>App Configuration</i>\n" +
-    "<b>APP ID</b>: " +
-    `<code>${htmlEscape(info.appId)}</code>` +
-    "\n" +
-    "<b>API HASH</b>: " +
-    `<code>${htmlEscape(info.apiHash)}</code>` +
-    "\n\n" +
-    "<i>Available MTProto Servers</i>\n" +
-    "<b>Production Configuration</b>: " +
-    `<code>${htmlEscape(info.productionConfiguration.ip)}</code> <u>${htmlEscape(info.productionConfiguration.dc)}</u>` +
-    "\n" +
-    "<b>Test Configuration</b>: " +
-    `<code>${htmlEscape(info.testConfiguration.ip)}</code> <u>${htmlEscape(info.testConfiguration.dc)}</u>` +
-    "\n\n" +
-    "<i>Disclaimer</i>: " +
-    "<u>It is forbidden to pass this value to third parties.</u>"
-  );
+  return [
+    "🎉 API 申请成功！",
+    `📞 号码：${htmlEscape(phone)}`,
+    `🆔 api_id：${htmlEscape(info.appId)}`,
+    `🔑 api_hash：${htmlEscape(info.apiHash)}`,
+  ].join("\n");
 }
 
 /** TGAPI 机器人错误详情的终端截断长度（详细日志进 dev.log，用户侧截断展示） */
 export function briefError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return message.length > 300 ? `${message.slice(0, 300)}…` : message;
+}
+
+/**
+ * my.telegram.org / 代理网关错误的统一分类。
+ * 用户侧只按这三类回固定文案：手机号格式、登录码错误、24h 风控；其余不回显接口原文。
+ */
+export type TgApiFlowErrorKind =
+  | "phone-invalid"
+  | "code-invalid"
+  | "rate-limited"
+  | "unknown";
+
+export function classifyTgApiFlowError(error: unknown): TgApiFlowErrorKind {
+  const text = briefError(error);
+  if (/PHONE_NUMBER_INVALID|Invalid phone number|INVALID_PHONE|手机号(?:格式)?无效/i.test(text)) {
+    return "phone-invalid";
+  }
+  if (/too many (?:tries|attempts)|FLOOD|风控|24\s*h|24\s*小时/i.test(text)) {
+    return "rate-limited";
+  }
+  if (
+    /PASSWORD_HASH_INVALID|CODE_INVALID|INVALID_CODE|Invalid code|incorrect code|验证码(?:错误|无效|过期)|登录码(?:错误|无效|过期)/i.test(
+      text,
+    )
+  ) {
+    return "code-invalid";
+  }
+  return "unknown";
 }

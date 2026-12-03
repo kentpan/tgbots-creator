@@ -3081,6 +3081,18 @@ export async function deleteTgApiUnlock(id: bigint): Promise<boolean> {
   return result.changes > 0;
 }
 
+/**
+ * 消费解锁：API 申请成功后删除 bot+user 维度的解锁记录，
+ * 使该用户再次申请时必须重新过门禁（每次解锁只允许成功申请一次）。
+ */
+export async function consumeTgApiUnlock(botId: bigint, userId: bigint): Promise<boolean> {
+  const result = await executeRun(
+    `DELETE FROM tgapi_unlocks WHERE bot_id = ? AND user_id = ?`,
+    [Number(botId), Number(userId)],
+  );
+  return result.changes > 0;
+}
+
 // ---------------------------------------------------------------------------
 // TGAPI申请（v2.1.16）— 机器人用户台账（最新菜单消息 id + 已创建 APP 结果）
 // ---------------------------------------------------------------------------

@@ -119,9 +119,12 @@ export async function closeBot(): Promise<void> {
 export function describeTelegramError(error: unknown): string | null {
   let message = "";
   if (error instanceof GrammyError) {
-    message = error.description.toLowerCase();
+    // 代理返回的响应可能不是标准 Telegram 错误体（如 {"ok":false,"error":"unknown_route"}
+    // 或网关 401/HTML 页），此时 grammY 构造的 GrammyError.description 为 undefined ——
+    // 直接 .toLowerCase() 会抛 TypeError，进而让调用方 catch 块再次抛错（HTTP 500）。
+    message = String(error.description ?? error.message ?? "").toLowerCase();
   } else if (error instanceof Error) {
-    message = error.message.toLowerCase();
+    message = String(error.message ?? "").toLowerCase();
   }
   for (const [fragment, text] of Object.entries(TELEGRAM_ERRORS)) {
     if (message.includes(fragment)) {

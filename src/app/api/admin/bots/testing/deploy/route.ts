@@ -374,7 +374,15 @@ export async function POST(request: Request): Promise<NextResponse> {
       guide,
     });
   } catch (error) {
-    return NextResponse.json({ ok: false, error: describeSyncError(error) }, { status: 200 });
+    // 防御：错误翻译本身若因非标准错误体（代理返回 {"ok":false} 但无 description 等）
+    // 抛错，绝不能让 catch 块二次抛错导致 HTTP 500 —— 必须始终回可读的 JSON 错误。
+    let message: string;
+    try {
+      message = describeSyncError(error);
+    } catch {
+      message = error instanceof Error ? error.message || error.name : String(error ?? "部署失败");
+    }
+    return NextResponse.json({ ok: false, error: message }, { status: 200 });
   }
 }
 

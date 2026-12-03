@@ -263,9 +263,15 @@ export function renderCustomKeyboardMarkup(config: CustomKeyboardConfig): Keyboa
   return keyboard;
 }
 
-/** 请求共享手机号键盘（TGAPI 创建API流程：点击「创建API」后获取手机号，Keyboard#requestContact） */
-export function requestContactKeyboard(shareText: string, cancelText: string): KeyboardMarkup {
-  const keyboard = new Keyboard().requestContact(shareText).row().text(cancelText);
+/**
+ * 手机号输入阶段键盘（v2.3.1：按需求移除「共享我的手机号」按钮）。
+ *
+ * 旧版用 Keyboard#requestContact 展示共享手机号按钮；现只允许手输国际格式手机号，
+ * 键盘只保留「取消」一个按钮。用户仍可直接手输手机号（流程本就支持手输）。
+ * 保留 shareText 形参仅为兼容既有调用签名，不再渲染共享按钮。
+ */
+export function requestContactKeyboard(_shareText: string, cancelText: string): KeyboardMarkup {
+  const keyboard = new Keyboard().text(cancelText);
   keyboard.resize_keyboard = true;
   keyboard.one_time_keyboard = true;
   return keyboard;

@@ -117,7 +117,7 @@ export const TGAPI_TEXTS_ZH: TgApiBotTexts = {
   unlockCodePrompt: "🔑 请输入解锁验证码完成验证：",
   gateButton: "🔐 授权认证",
   askPhone:
-    "📱 请发送你的 Telegram 手机号（国际格式，如 +8613800138000），或点击下方按钮授权共享\n\n任意阶段发送 /start 可重新开始",
+    "📱 请发送你的 Telegram 手机号（国际格式，如 +8613800138000）\n\n任意阶段发送 /start 可重新开始",
   afterRecvdCode: [
     "收到！\n",
     "现在请发送你从 Telegram 收到的登录码！\n\n",
@@ -128,7 +128,7 @@ export const TGAPI_TEXTS_ZH: TgApiBotTexts = {
   erredPage: "出错了，获取 APP ID 失败。请稍后重试，或发送 /start 重新开始。",
   invalidCode: "抱歉，输入内容似乎不是有效的 Telegram 网页登录码",
   invalidPhone: "抱歉，输入内容似乎不是有效的手机号",
-  invalidPhoneFormat: "📱 手机号格式错误：请输入以 + 开头的国际格式号码（如 +8613800138000），或点击下方按钮授权共享",
+  invalidPhoneFormat: "📱 手机号格式错误：请输入以 + 开头的国际格式号码（如 +8613800138000）",
   askAppTitle: "✏️ 请发送 APP 名称（App title，1-32 个字符）。\n当前默认：{default}\n\n任意阶段发送 /start 可重新开始",
   askAppDescription: "📝 请发送 APP 描述（App description，1-200 个字符）。\n当前默认：{default}\n\n任意阶段发送 /start 可重新开始",
   helpText:
@@ -168,7 +168,7 @@ export const TGAPI_TEXTS_EN: TgApiBotTexts = {
   unlockCodePrompt: "🔑 Please send your unlock code to complete verification:",
   gateButton: "🔐 Authorize",
   askPhone:
-    "📱 Please send your Telegram phone number in international format, e.g. +14155552671, or tap the button below to share it\n\n" +
+    "📱 Please send your Telegram phone number in international format, e.g. +14155552671\n\n" +
     "/start at any stage to restart",
   afterRecvdCode: [
     "I see!\n",
@@ -184,7 +184,7 @@ export const TGAPI_TEXTS_EN: TgApiBotTexts = {
   invalidPhone:
     "sorry, but the input does not seem to be a valid phone number",
   invalidPhoneFormat:
-    "📱 Invalid phone format: please send a number starting with + in international format (e.g. +14155552671), or tap the button below to share it",
+    "📱 Invalid phone format: please send a number starting with + in international format (e.g. +14155552671)",
   askAppTitle:
     "✏️ Please send the App title (1-32 characters).\n" +
     "Current default: {default}\n\n/start at any stage to restart",
@@ -237,6 +237,8 @@ export interface TgApiSystemTexts {
   starsInvoicePending: string;
   sessionLost: string;
   requestLoginCodeFail: (error: string) => string;
+  /** 连续申请/验证码请求过多触发 my.telegram.org 24h 风控时的唯一文案 */
+  requestCodeRejected24h: string;
   pipelineFail: (error: string) => string;
   /** 语言切换按钮（v2.1.14 起 /language 指令已移除）点击后的切换确认文案 */
   languageHelp: (current: string) => string;
@@ -261,6 +263,7 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
     sessionLost: "会话状态已丢失，请重新发送手机号（或发送 /start 重新开始）。",
     requestLoginCodeFail: (error) =>
       `请求登录码失败：${error}\n\n请重新发送手机号（国际格式，如 +8613800138000）。`,
+    requestCodeRejected24h: "⚠️ my.telegram.org拒绝了验证码请求，请等待24h后再申请！",
     pipelineFail: (error) => `处理失败：${error}`,
     languageHelp: (current) =>
       `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
@@ -289,6 +292,8 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
       "The conversation state was lost. Please send your phone number again (or send /start to restart).",
     requestLoginCodeFail: (error) =>
       `Failed to request the login code: ${error}\n\nPlease send your phone number again (international format, e.g. +14155552671).`,
+    requestCodeRejected24h:
+      "⚠️ my.telegram.org rejected the verification code request. Please wait 24h before applying again!",
     pipelineFail: (error) => `Processing failed: ${error}`,
     languageHelp: (current) =>
       `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
