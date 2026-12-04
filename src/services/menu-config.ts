@@ -312,6 +312,11 @@ export interface MenuButtonAction {
   tgapi_value?: string;
   /** tgapi_func 类型专用：首次对话解锁门禁（true=未解锁用户点击先进入验证码验证流程） */
   tgapi_unlock?: boolean;
+  /**
+   * tgapi_func 类型专用：申请成功后需再次解锁（true=申请成功后消费该用户的解锁台账，
+   * 下次申请必须重新过门禁；与 tgapi_unlock 互斥，不能同时开启）。
+   */
+  tgapi_relock?: boolean;
   /** v2.3 通用门禁前置验证（所有动作类型可用）：点击先过通用门禁解锁（bots.config.gate） */
   gateRequired?: boolean;
   /** tgapi_func 类型专用：点击后的响应提示消息（中英双语，先于功能执行发送） */
@@ -617,6 +622,7 @@ function parseAction(raw: unknown): MenuButtonAction {
       action.tgapi_value = source.tgapi_value;
     }
     if (source.tgapi_unlock === true) action.tgapi_unlock = true;
+    if (source.tgapi_relock === true) action.tgapi_relock = true;
     const response = parseTgApiResponse(source.tgapi_response);
     if (response) action.tgapi_response = response;
     const success = parseTgApiResponse(source.tgapi_success);

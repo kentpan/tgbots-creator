@@ -38,6 +38,8 @@ interface SimFlowState {
   /** 当前按钮配置的结果消息模板（创建流程结束时渲染 success/fail 槽位） */
   pendingSuccess?: { zh: string; en: string };
   pendingFail?: { zh: string; en: string };
+  /** 申请成功后需再次解锁（按钮 tgapi_relock=true 带入）：成功后清 unlocked 重新上锁 */
+  pendingRelock?: boolean;
 }
 
 const SIM_DEMO_API = { apiId: "2049583", apiHash: "b6f1d4e2a9c8372f5d0e1a4b8c7d6e5f" };
@@ -155,12 +157,14 @@ export function useDesignerSimChat({
           flow.stage = "unlock";
           flow.pendingSuccess = action.tgapi_success;
           flow.pendingFail = action.tgapi_fail;
+          flow.pendingRelock = action.tgapi_relock === true;
           simRef.current?.appendMessage("dm", { from: "bot", text: texts.unlockPrompt });
           return;
         }
         // 3. 已解锁/未开启门禁 → 创建流程
         flow.pendingSuccess = action.tgapi_success;
         flow.pendingFail = action.tgapi_fail;
+        flow.pendingRelock = action.tgapi_relock === true;
         startSimCreate();
         return;
       }
@@ -315,6 +319,8 @@ export function useDesignerSimChat({
         window.setTimeout(() => {
           const created = { phone: flow.phone ?? "+8613800138000", ...SIM_DEMO_API };
           flow.created = created;
+          // 对应运行端 tgapi_relock：申请成功后消费解锁台账 → 仿真中重新上锁
+          if (flow.pendingRelock === true) flow.unlocked = false;
           simRef.current?.appendMessage("dm", {
             from: "bot",
             text:

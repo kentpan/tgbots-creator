@@ -98,6 +98,8 @@ interface KbFlow {
   pendingAction?: MenuButtonAction;
   pendingSuccess?: { zh: string; en: string };
   pendingFail?: { zh: string; en: string };
+  /** 申请成功后需再次解锁（按钮 tgapi_relock=true 带入）：成功后清 unlocked 重新上锁 */
+  pendingRelock?: boolean;
   pendingPrefSuccess?: { zh: string; en: string };
 }
 
@@ -258,6 +260,7 @@ export function TgApiKeyboardFlowSim({
     flow.phone = "";
     flow.pendingSuccess = undefined;
     flow.pendingFail = undefined;
+    flow.pendingRelock = undefined;
     flow.pendingFunc = undefined;
     flow.pendingAction = undefined;
     flow.pendingPrefSuccess = undefined;
@@ -297,6 +300,8 @@ export function TgApiKeyboardFlowSim({
       const flowNow = flowRef.current;
       const phone = flowNow.phone || SIM_DEMO_PHONE;
       flowNow.created = { phone, apiId: SIM_DEMO_INFO.appId, apiHash: SIM_DEMO_INFO.apiHash };
+      // 对应运行端 tgapi_relock：申请成功后消费解锁台账 → 仿真中重新上锁
+      if (flowNow.pendingRelock === true) flowNow.unlocked = false;
       simRef.current?.patchMessage("dm", progressId, {
         text:
           htmlToPlainText(buildAppResultHTML(phone, SIM_DEMO_INFO)) +
@@ -335,6 +340,7 @@ export function TgApiKeyboardFlowSim({
       }
       flow.pendingSuccess = action?.tgapi_success;
       flow.pendingFail = action?.tgapi_fail;
+      flow.pendingRelock = action?.tgapi_relock === true;
       startPhone();
       return;
     }

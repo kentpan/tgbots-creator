@@ -287,7 +287,8 @@ CREATE TABLE "tgapi_unlocks" (
       "username" TEXT,
       "mode" TEXT NOT NULL DEFAULT 'captcha',
       "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "deleted_time" DATETIME
     );
 CREATE TABLE "tgapi_bot_users" (
       "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,

@@ -134,6 +134,7 @@ function parseButton(
       if (typeof action.tgapi_func === "string") button.action.tgapi_func = action.tgapi_func;
       if (typeof action.tgapi_value === "string") button.action.tgapi_value = action.tgapi_value;
       if (action.tgapi_unlock === true) button.action.tgapi_unlock = true;
+      if (action.tgapi_relock === true) button.action.tgapi_relock = true;
       // v2.3 通用门禁前置（与内嵌按钮同字段）
       if (action.gateRequired === true) button.action.gateRequired = true;
       if (typeof action.url === "string" && isHttpUrl(action.url)) button.action.url = action.url;

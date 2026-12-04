@@ -599,6 +599,7 @@ async function tgapiMainFlow(
   const runCreateFlow = async (
     entry: FlowCtx,
     templates: { success?: MenuTgApiResponse; fail?: MenuTgApiResponse } | undefined,
+    relock = false,
   ): Promise<StepResult> => {
     // v3.0.7：不再因 tgapi_bot_users 已有 API 而拦截。用户再次申请时门禁层会重新要求解锁，
     // 成功后再次回读同一个 api_id/api_hash，也算一次成功申请。
@@ -796,11 +797,11 @@ async function tgapiMainFlow(
           appHash: info.apiHash,
         });
       });
-      // 每次门禁解锁只允许成功申请一次：成功后立即消费解锁记录，再次申请必须重新验证。
-      // 无论解锁来自 TGAPI 门禁还是通用门禁 composer，都按 bot+user 消费同一张台账。
-      const unlockConsumed = await conversation.external(() =>
-        consumeTgApiUnlock(botId, userId),
-      );
+      // 申请成功后需再次解锁（按钮 tgapi_relock=true）：成功后消费解锁台账，
+      // 下次申请必须重新过门禁；未开启时解锁一次永久有效（不消费）。
+      const unlockConsumed = relock
+        ? await conversation.external(() => consumeTgApiUnlock(botId, userId))
+        : false;
       // 唯一成功消息 = 固定四行；主键盘直接挂在这条消息上，不再追加 start/模板消息。
       await editProgress(buildAppResultHTML(phone, info), true, mainMarkup);
       console.log(
@@ -926,7 +927,7 @@ async function tgapiMainFlow(
           const result = await runCreateFlow(evt, {
             success: action?.tgapi_success,
             fail: action?.tgapi_fail,
-          });
+          }, action?.tgapi_relock === true);
           if (result === "restart") {
             showMenu = true;
             continue outer;

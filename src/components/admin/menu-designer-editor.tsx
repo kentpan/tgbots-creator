@@ -809,11 +809,39 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
               checked={action.tgapi_unlock === true}
               onCheckedChange={(checked) =>
                 update((draft) => {
-                  if (checked) draft.action.tgapi_unlock = true;
-                  else delete draft.action.tgapi_unlock;
+                  if (checked) {
+                    // 与「申请成功后需再次解锁」互斥：开启本项时关闭对方
+                    draft.action.tgapi_unlock = true;
+                    delete draft.action.tgapi_relock;
+                  } else delete draft.action.tgapi_unlock;
                 })
               }
               aria-label="首次对话解锁门禁"
+            />
+          </div>
+
+          {/* 申请成功后需再次解锁（TGAPI 每按钮可选；与首次对话解锁门禁互斥） */}
+          <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
+            <div className="min-w-0 pr-3">
+              <p className="text-sm font-medium">🔁 申请成功后需再次解锁</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                开启：本按钮申请成功后删除该用户的解锁记录，下次申请必须重新过门禁
+                （每次解锁只允许成功申请一次）。与「首次对话解锁门禁」互斥，不能同时开启；
+                两个开关可以同时关闭（点击不验证，成功后也不重新锁定）。
+              </p>
+            </div>
+            <Switch
+              checked={action.tgapi_relock === true}
+              onCheckedChange={(checked) =>
+                update((draft) => {
+                  if (checked) {
+                    // 与「首次对话解锁门禁」互斥：开启本项时关闭对方
+                    draft.action.tgapi_relock = true;
+                    delete draft.action.tgapi_unlock;
+                  } else delete draft.action.tgapi_relock;
+                })
+              }
+              aria-label="申请成功后需再次解锁"
             />
           </div>
 

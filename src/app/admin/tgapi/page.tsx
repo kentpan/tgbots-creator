@@ -142,6 +142,7 @@ export default async function TgApiPage({
                 username: unlock.username ?? null,
                 mode: unlock.mode,
                 time: formatBeijingDateTimeMinute(unlock.updatedTime),
+                deleted: unlock.deletedTime !== null,
               })),
             }
           : null

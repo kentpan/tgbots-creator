@@ -88,6 +88,8 @@ export interface MenuCommandRegistry {
     action: {
       func: string;
       unlock: boolean;
+      /** 申请成功后需再次解锁（与 unlock 互斥）：成功后消费解锁台账 */
+      relock: boolean;
       value?: string;
       response?: MenuTgApiResponse;
       success?: MenuTgApiResponse;
@@ -230,6 +232,7 @@ function appendButton(
       // 过期拦截/门禁检测/已创建检测全部在执行器内完成。
       const func = (action.tgapi_func ?? "").trim();
       const unlock = action.tgapi_unlock === true;
+      const relock = action.tgapi_relock === true;
       const value = action.tgapi_value ?? "";
       const response = action.tgapi_response;
       const success = action.tgapi_success;
@@ -241,7 +244,7 @@ function appendButton(
           );
           return;
         }
-        await registry.tgapiFuncRunner(ctx, { func, unlock, value, response, success, fail });
+        await registry.tgapiFuncRunner(ctx, { func, unlock, relock, value, response, success, fail });
       }));
       return;
     }

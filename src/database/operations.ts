@@ -37,6 +37,8 @@ export function ensureAppSchema(): Promise<void> {
       await ensureColumn("invite_links", "expire_date", "TEXT");
       await ensureColumn("invite_links", "member_limit", "INTEGER");
       await ensureColumn("invite_links", "chat_is_private", "INTEGER");
+      // v3.0.5 解锁台账逻辑删除（保留全部解锁/消费/撤销历史）
+      await ensureColumn("tgapi_unlocks", "deleted_time", "DATETIME");
     })().catch((error: unknown) => {
       // 失败清空缓存：下次调用重试（例如首次部署 D1 偶发抖动）
       appSchemaReady = null;
@@ -3014,6 +3016,11 @@ export interface TgApiUnlockRow {
   mode: string;
   createdTime: Date;
   updatedTime: Date;
+  /**
+   * 逻辑删除时间（v3.0.5）：NULL=解锁有效；非 NULL=已消费（申请成功后需再次解锁）
+   * 或管理员撤销的时间。台账物理保留全部历史行，删除只标记本列。
+   */
+  deletedTime: Date | null;
 }
 
 function mapTgApiUnlock(row: Record<string, unknown>): TgApiUnlockRow {
@@ -3025,22 +3032,23 @@ function mapTgApiUnlock(row: Record<string, unknown>): TgApiUnlockRow {
     mode: (row.mode as string) ?? "captcha",
     createdTime: toDate(row.created_time),
     updatedTime: toDate(row.updated_time),
+    deletedTime: toDateOrNull(row.deleted_time),
   };
 }
 
-/** 查询用户对某个 TGAPI 机器人的解锁状态（未解锁返回 null） */
+/** 查询用户对某个 TGAPI 机器人的有效解锁状态（未解锁或已消费/已撤销返回 null） */
 export async function getTgApiUnlock(
   botId: bigint,
   userId: bigint,
 ): Promise<TgApiUnlockRow | null> {
   const row = await queryOne<Record<string, unknown>>(
-    `SELECT * FROM tgapi_unlocks WHERE bot_id = ? AND user_id = ?`,
+    `SELECT * FROM tgapi_unlocks WHERE bot_id = ? AND user_id = ? AND deleted_time IS NULL`,
     [Number(botId), Number(userId)],
   );
   return row ? mapTgApiUnlock(row) : null;
 }
 
-/** 列出某个 TGAPI 机器人的全部解锁用户（按解锁时间倒序） */
+/** 列出某个 TGAPI 机器人的全部解锁台账（含已消费/已撤销历史行，按解锁时间倒序） */
 export async function listTgApiUnlocks(botId: bigint): Promise<TgApiUnlockRow[]> {
   const rows = await queryAll<Record<string, unknown>>(
     `SELECT * FROM tgapi_unlocks WHERE bot_id = ? ORDER BY id DESC`,
@@ -3049,7 +3057,7 @@ export async function listTgApiUnlocks(botId: bigint): Promise<TgApiUnlockRow[]>
   return rows.map(mapTgApiUnlock);
 }
 
-/** 记录/更新解锁状态（upsert：同一机器人同一用户仅一行） */
+/** 记录/更新解锁状态（upsert：同一机器人同一用户仅一行；再次解锁重新激活已消费/已撤销行） */
 export async function saveTgApiUnlock(input: {
   botId: bigint;
   userId: bigint;
@@ -3057,12 +3065,13 @@ export async function saveTgApiUnlock(input: {
   mode: string;
 }): Promise<TgApiUnlockRow | null> {
   await executeRun(
-    `INSERT INTO tgapi_unlocks (bot_id, user_id, username, mode, created_time, updated_time)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO tgapi_unlocks (bot_id, user_id, username, mode, created_time, updated_time, deleted_time)
+     VALUES (?, ?, ?, ?, ?, ?, NULL)
      ON CONFLICT(bot_id, user_id) DO UPDATE SET
        username = excluded.username,
        mode = excluded.mode,
-       updated_time = excluded.updated_time`,
+       updated_time = excluded.updated_time,
+       deleted_time = NULL`,
     [
       Number(input.botId),
       Number(input.userId),
@@ -3075,20 +3084,23 @@ export async function saveTgApiUnlock(input: {
   return getTgApiUnlock(input.botId, input.userId);
 }
 
-/** 撤销解锁（管理员操作） */
+/** 撤销解锁（管理员操作；逻辑删除，台账保留全部历史） */
 export async function deleteTgApiUnlock(id: bigint): Promise<boolean> {
-  const result = await executeRun(`DELETE FROM tgapi_unlocks WHERE id = ?`, [Number(id)]);
+  const result = await executeRun(
+    `UPDATE tgapi_unlocks SET deleted_time = ?, updated_time = ? WHERE id = ? AND deleted_time IS NULL`,
+    [dateText(new Date()), dateText(new Date()), Number(id)],
+  );
   return result.changes > 0;
 }
 
 /**
- * 消费解锁：API 申请成功后删除 bot+user 维度的解锁记录，
- * 使该用户再次申请时必须重新过门禁（每次解锁只允许成功申请一次）。
+ * 消费解锁：API 申请成功后逻辑删除 bot+user 维度的有效解锁记录
+ * （deleted_time 标记，物理行保留），该用户再次申请时必须重新过门禁。
  */
 export async function consumeTgApiUnlock(botId: bigint, userId: bigint): Promise<boolean> {
   const result = await executeRun(
-    `DELETE FROM tgapi_unlocks WHERE bot_id = ? AND user_id = ?`,
-    [Number(botId), Number(userId)],
+    `UPDATE tgapi_unlocks SET deleted_time = ?, updated_time = ? WHERE bot_id = ? AND user_id = ? AND deleted_time IS NULL`,
+    [dateText(new Date()), dateText(new Date()), Number(botId), Number(userId)],
   );
   return result.changes > 0;
 }

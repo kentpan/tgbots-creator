@@ -731,6 +731,8 @@ export interface BotSessionData {
      */
     pendingSuccess?: { zh: string; en: string };
     pendingFail?: { zh: string; en: string };
+    /** 申请成功后需再次解锁（按钮 tgapi_relock=true 带入）：成功后消费解锁台账 */
+    pendingRelock?: boolean;
   };
   /** TGAPI 对话语言偏好（v2.1.7 中英文双语；未设置时按用户 language_code 自动识别） */
   tgapiLang?: "zh" | "en";

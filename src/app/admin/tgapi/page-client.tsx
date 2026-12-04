@@ -89,6 +89,8 @@ export interface TgApiUnlockItem {
   mode: string;
   /** 服务端预格式化的北京时间（数据层产出，视觉层直接展示） */
   time: string;
+  /** 逻辑删除状态：true=已消费（申请成功后需再次解锁）或管理员撤销，行仅作历史展示 */
+  deleted: boolean;
 }
 
 export function TgApiPageClient({
@@ -371,13 +373,14 @@ export function TgApiPageClient({
                   <th className="px-4 py-3 font-medium">用户名</th>
                   <th className="px-4 py-3 font-medium">解锁方式</th>
                   <th className="px-4 py-3 font-medium">解锁时间</th>
+                  <th className="px-4 py-3 font-medium">状态</th>
                   <th className="px-4 py-3 font-medium">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {unlockPanel.unlocks.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-sm text-muted-foreground">
+                    <td colSpan={7} className="px-4 py-8 text-center text-sm text-muted-foreground">
                       暂无解锁用户
                     </td>
                   </tr>
@@ -393,15 +396,26 @@ export function TgApiPageClient({
                         <UnlockModeBadge />
                       </td>
                       <td className="px-4 py-3 text-sm text-muted-foreground">{unlock.time}</td>
+                      <td className="px-4 py-3 text-sm">
+                        {unlock.deleted ? (
+                          <span className="text-muted-foreground">已失效（历史记录）</span>
+                        ) : (
+                          <span className="font-medium text-green-600">有效</span>
+                        )}
+                      </td>
                       <td className="px-4 py-3">
-                        <ConfirmDialog
-                          title="撤销解锁状态"
-                          description={`确定撤销用户 ${unlock.username ? `@${unlock.username}` : `#${unlock.userId}`} 的解锁状态吗？撤销后该用户需重新通过门禁验证。`}
-                          action={revokeTgApiUnlockAction}
-                          fields={{ id: unlock.id, bot_id: unlockPanel.botId }}
-                          trigger="撤销解锁"
-                          triggerClassName="inline-flex h-8 items-center rounded-md border border-red-200 px-3 text-sm font-medium text-red-600 hover:bg-red-50"
-                        />
+                        {unlock.deleted ? (
+                          <span className="text-sm text-muted-foreground">-</span>
+                        ) : (
+                          <ConfirmDialog
+                            title="撤销解锁状态"
+                            description={`确定撤销用户 ${unlock.username ? `@${unlock.username}` : `#${unlock.userId}`} 的解锁状态吗？撤销后该用户需重新通过门禁验证（历史记录保留）。`}
+                            action={revokeTgApiUnlockAction}
+                            fields={{ id: unlock.id, bot_id: unlockPanel.botId }}
+                            trigger="撤销解锁"
+                            triggerClassName="inline-flex h-8 items-center rounded-md border border-red-200 px-3 text-sm font-medium text-red-600 hover:bg-red-50"
+                          />
+                        )}
                       </td>
                     </tr>
                   ))

@@ -467,7 +467,7 @@ export async function registerTgApiHandlers(
     ctx: BotContext,
     lang: TgApiLang,
     unlockRequired: boolean,
-    templates?: { success?: MenuTgApiResponse; fail?: MenuTgApiResponse },
+    templates?: { success?: MenuTgApiResponse; fail?: MenuTgApiResponse; relock?: boolean },
   ): Promise<void> {
     const from = ctx.from;
     if (!from || from.is_bot) return;
@@ -485,12 +485,16 @@ export async function registerTgApiHandlers(
       }
       return;
     }
-    // 3. 已解锁 → 创建API流程（按钮级结果消息模板随会话带入，登录码流程结束时渲染）
+    // 3. 已解锁 → 创建API流程（按钮级结果消息模板随会话带入，登录码流程结束时渲染；
+    //    relock=true 时成功后消费解锁台账，下次申请必须重新过门禁）
     if (templates?.success) {
       ctx.session.tgapi = { state: "phone", ...ctx.session.tgapi, pendingSuccess: templates.success };
     }
     if (templates?.fail) {
       ctx.session.tgapi = { state: "phone", ...ctx.session.tgapi, pendingFail: templates.fail };
+    }
+    if (templates?.relock === true) {
+      ctx.session.tgapi = { state: "phone", ...ctx.session.tgapi, pendingRelock: true };
     }
     await beginApplication(ctx, lang);
   }
@@ -538,7 +542,7 @@ export async function registerTgApiHandlers(
   // v2.1.16：TGAPI 内置功能执行器（菜单按钮 tgapi_func 点击统一入口，bot-menu 渲染层调用）。
   // 按钮级门禁开关与响应文案随 action 透传；响应消息先发（{{变量}} 按真实上下文渲染），
   // 群内点击一律引导私聊完成（创建/查看 API 都是私聊流程）。
-  registry.tgapiFuncRunner = async (ctx, { func, unlock, value, response, success, fail }) => {
+  registry.tgapiFuncRunner = async (ctx, { func, unlock, relock, value, response, success, fail }) => {
     const from = ctx.from;
     if (!from || from.is_bot) return;
     const lang = langOf(ctx as BotContext);
@@ -552,7 +556,7 @@ export async function registerTgApiHandlers(
       return;
     }
     if (func === "create") {
-      await runCreateApi(ctx as BotContext, lang, unlock, { success, fail });
+      await runCreateApi(ctx as BotContext, lang, unlock, { success, fail, relock });
       return;
     }
     if (func === "my") {
@@ -873,8 +877,11 @@ export async function registerTgApiHandlers(
           appId: scraped.info.appId,
           appHash: scraped.info.apiHash,
         });
-        // 每次门禁解锁只允许成功申请一次：无论解锁来自 TGAPI 门禁还是通用门禁，都消费同一台账。
-        const unlockConsumed = await consumeTgApiUnlock(botId, BigInt(from.id));
+        // 申请成功后需再次解锁（按钮 tgapi_relock=true，经 session.pendingRelock 透传）：
+        // 成功后消费解锁台账，下次申请必须重新过门禁；未开启时解锁一次永久有效。
+        const unlockConsumed = ctx.session.tgapi?.pendingRelock === true
+          ? await consumeTgApiUnlock(botId, BigInt(from.id))
+          : false;
         // 唯一成功消息 = 固定四行；不附加 footer / 成功模板。
         await editProgress(buildAppResultHTML(flow.phone, scraped.info), true);
         console.log(
