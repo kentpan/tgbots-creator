@@ -278,6 +278,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         const createResult = await proxyCreateApp({
           stelToken: session.stelToken ?? "",
           cookies: session.proxyCookies ?? {},
+          formHash: session.appHash ?? "",
           appTitle: title,
           appShortName: shortName,
           appPlatform: appPlatform,

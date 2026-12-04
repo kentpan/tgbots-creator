@@ -187,7 +187,7 @@ export async function proxyGetApp(stelToken: string, cookies: ProxyCookies): Pro
 
 /** step 4: create-app → {appId, apiHash, cookies} */
 export async function proxyCreateApp(input: {
-  stelToken: string; cookies: ProxyCookies; appTitle: string; appShortName: string;
+  stelToken: string; cookies: ProxyCookies; formHash: string; appTitle: string; appShortName: string;
   appPlatform: string; appUrl: string; appDescription: string;
 }): Promise<{ appId: string; apiHash: string; cookies: ProxyCookies }> {
   const cfg = await getTgapiProxyConfig();
@@ -196,7 +196,7 @@ export async function proxyCreateApp(input: {
   const startedAt = Date.now();
   interface CreateResp { api_id?: string | number; api_hash?: string; cookies?: ProxyCookies; error?: string }
   const data = await proxyPost<CreateResp>(cfg, "/api/create-app", {
-    stel_token: input.stelToken, cookies: input.cookies,
+    stel_token: input.stelToken, cookies: input.cookies, form_hash: input.formHash,
     app_title: input.appTitle, app_shortname: input.appShortName,
     app_platform: input.appPlatform, app_url: input.appUrl, app_desc: input.appDescription,
   }, startedAt);

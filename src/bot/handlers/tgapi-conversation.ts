@@ -787,15 +787,15 @@ async function tgapiMainFlow(
 
     if (scraped?.ok && scraped.info) {
       const info = scraped.info;
-      await conversation.external(() =>
-        saveTgApiBotUser({
+      await conversation.external(async () => {
+        await saveTgApiBotUser({
           botId,
           userId,
           appPhone: phone,
           appId: info.appId,
           appHash: info.apiHash,
-        }),
-      );
+        });
+      });
       // 每次门禁解锁只允许成功申请一次：成功后立即消费解锁记录，再次申请必须重新验证。
       // 无论解锁来自 TGAPI 门禁还是通用门禁 composer，都按 bot+user 消费同一张台账。
       const unlockConsumed = await conversation.external(() =>
@@ -835,7 +835,7 @@ async function tgapiMainFlow(
     // —— 入口门禁（v2.2.7 核心）：门禁已配置且未验证 → 消息+内嵌按钮 → 验证 → 调起键盘 ——
     if (
       isTgApiGateConfigured(cfg) &&
-      !(await conversation.external(() => getTgApiUnlock(botId, userId)))
+      !(await conversation.external(async () => Boolean(await getTgApiUnlock(botId, userId))))
     ) {
       const gate = await runGateStep(ctx);
       if (gate === "restart") continue outer; // /start 重入：未解锁仍先过门禁
@@ -898,7 +898,7 @@ async function tgapiMainFlow(
 
       // —— 通用门禁中间件步（tgapi-gate 组件）：按钮声明 tgapi_unlock 且未解锁 → 先过门禁 ——
       if (resolved.action?.tgapi_unlock === true) {
-        const unlocked = await conversation.external(() => getTgApiUnlock(botId, userId));
+        const unlocked = await conversation.external(async () => Boolean(await getTgApiUnlock(botId, userId)));
         if (!unlocked) {
           const gate = await runGateStep(evt);
           if (gate === "restart") {
@@ -934,7 +934,10 @@ async function tgapiMainFlow(
           break;
         }
         case "my": {
-          const botUser = await conversation.external(() => getTgApiBotUser(botId, userId));
+          const botUser = await conversation.external(async () => {
+            const row = await getTgApiBotUser(botId, userId);
+            return row ? { appPhone: row.appPhone, appId: row.appId, appHash: row.appHash } : null;
+          });
           if (!botUser?.appId) {
             await replyTemplate(evt, action?.tgapi_fail, texts().myApiEmpty);
             break;

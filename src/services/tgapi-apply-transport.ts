@@ -121,6 +121,7 @@ export async function createTgApiApp(
     const created = await proxyCreateApp({
       stelToken: transport.stelToken,
       cookies: transport.cookies,
+      formHash: input.tgAppHash,
       appTitle: input.appTitle,
       appShortName: input.appShortName,
       appPlatform: input.appPlatform,
