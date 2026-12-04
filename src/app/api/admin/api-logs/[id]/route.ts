@@ -11,18 +11,24 @@ export async function GET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
-  const admin = await getCurrentAdmin();
-  if (!admin) {
-    return NextResponse.json({ ok: false, error: "未登录" }, { status: 401 });
+  try {
+    const admin = await getCurrentAdmin();
+    if (!admin) {
+      return NextResponse.json({ ok: false, error: "未登录" }, { status: 401 });
+    }
+    const { id } = await params;
+    const numericId = Number(id);
+    if (!Number.isInteger(numericId) || numericId <= 0) {
+      return NextResponse.json({ ok: false, error: "无效的日志 ID" }, { status: 400 });
+    }
+    const row = await getApiLogDetail(numericId);
+    if (!row) {
+      return NextResponse.json({ ok: false, error: "日志不存在或已被清理" }, { status: 404 });
+    }
+    return NextResponse.json({ ok: true, log: row });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[api-logs] 详情查询失败 id=${JSON.stringify(params)}:`, error);
+    return NextResponse.json({ ok: false, error: `API 日志详情失败：${message}` }, { status: 500 });
   }
-  const { id } = await params;
-  const numericId = Number(id);
-  if (!Number.isInteger(numericId) || numericId <= 0) {
-    return NextResponse.json({ ok: false, error: "无效的日志 ID" }, { status: 400 });
-  }
-  const row = await getApiLogDetail(numericId);
-  if (!row) {
-    return NextResponse.json({ ok: false, error: "日志不存在或已被清理" }, { status: 404 });
-  }
-  return NextResponse.json({ ok: true, log: row });
 }

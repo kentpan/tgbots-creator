@@ -16,6 +16,7 @@
 
 import { getAppSetting } from "@/database/operations";
 import { logApi } from "@/lib/api-log";
+import { normalizeTgLoginCodeForUse } from "@/services/tgapi-flow-text";
 
 export interface TgapiProxyConfig {
   enabled: boolean;
@@ -102,6 +103,28 @@ function authHeaders(cfg: TgapiProxyConfig): Record<string, string> {
 
 const PROXY_TIMEOUT_MS = 30000;
 
+/**
+ * 网络层失败翻译：DNS 解析失败 / 证书无效 / 超时 / 拒绝连接 等 fetch 底层错误,
+ * 转成管理员可自行排查的明确提示（已带 "TGAPI代理" 前缀的业务错误原样保留）。
+ */
+function translateProxyNetworkError(message: string): string {
+  if (/TGAPI代理/.test(message)) return message;
+  const m = message.toLowerCase();
+  if (/enotfound|getaddrinfo|nodename nor servname|name or service not known|name resolved|dns/.test(m)) {
+    return "代理域名无法解析（DNS 失败）：请检查网关域名 DNS 记录是否已生效";
+  }
+  if (/self[- ]signed|certificate|ssl|tls/.test(m)) {
+    return "代理 HTTPS 证书无效（自签名/过期/域名不匹配）：请为网关域名配置有效证书";
+  }
+  if (/econnrefused/.test(m)) {
+    return "代理端口拒绝连接：网关进程未运行，或 nginx 反代端口配置错误";
+  }
+  if (/etimedout|timeout|abort|timed? ?out/.test(m)) {
+    return "代理连接超时：网关不可达（防火墙/安全组未放行，或网关未启动）";
+  }
+  return `代理网络请求失败：${message}`;
+}
+
 interface ProxyCookies {
   [key: string]: string;
 }
@@ -132,8 +155,11 @@ async function proxyPost<T = unknown>(cfg: TgapiProxyConfig, path: string, body:
     logApi({ category: "tgapi", method: `proxy ${path}`, ok: true, statusCode, requestPayload, responseBody: responseText, durationMs: Date.now() - startedAt });
     return data as T;
   } catch (error) {
-    logApi({ category: "tgapi", method: `proxy ${path}`, ok: false, statusCode, requestPayload, responseBody: responseText || null, error: error instanceof Error ? error.message : String(error), durationMs: Date.now() - startedAt });
-    throw error;
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const causeMsg = error instanceof Error && error.cause instanceof Error ? error.cause.message : "";
+    const fullMsg = causeMsg ? `${rawMsg} (${causeMsg})` : rawMsg;
+    logApi({ category: "tgapi", method: `proxy ${path}`, ok: false, statusCode, requestPayload, responseBody: responseText || null, error: fullMsg, durationMs: Date.now() - startedAt });
+    throw new Error(translateProxyNetworkError(fullMsg));
   }
 }
 
@@ -157,8 +183,10 @@ export async function proxyVerifyCode(phone: string, randomHash: string, code: s
   const configError = validateTgapiProxyConfig(cfg);
   if (configError) throw new Error(`TGAPI代理配置无效：${configError}`);
   const startedAt = Date.now();
+  const normalizedCode = normalizeTgLoginCodeForUse(code);
+  if (!normalizedCode) return { ok: false, stelToken: "", cookies, error: "登录码格式无效" };
   interface VerifyResp { ok?: boolean; stel_token?: string; cookies?: ProxyCookies; error?: string }
-  const data = await proxyPost<VerifyResp>(cfg, "/api/verify-code", { phone, random_hash: randomHash, code, cookies }, startedAt);
+  const data = await proxyPost<VerifyResp>(cfg, "/api/verify-code", { phone, random_hash: randomHash, code: normalizedCode, cookies }, startedAt);
   if (data.ok === false) return { ok: false, stelToken: "", cookies: data.cookies ?? cookies, error: data.error ?? "登录失败" };
   if (typeof data.stel_token !== "string" || !data.stel_token.trim()) {
     return { ok: false, stelToken: "", cookies: data.cookies ?? cookies, error: data.error ?? "代理未返回 stel_token" };

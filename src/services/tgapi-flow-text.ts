@@ -27,18 +27,15 @@ import { htmlEscape } from "@/utils/html";
 const TG_WEB_LOGIN_NOTICE = "This is your login code:";
 const LOGIN_CODE_ENTITY_TYPES = new Set(["code", "pre"]);
 
-function normalizeLoginCodeToken(raw: string, strict = false): string | null {
-  const token = raw
-    .trim()
-    .replace(/^`+/, "")
-    .replace(/`+$/, "")
-    .trim();
-  // 官方码是一整段不含空格的 token；长度限制只为防止误吞整段正文。
-  if (!token || token.length < 4 || token.length > 64 || /\s/.test(token)) return null;
-  // 任何路径都不接受中文标签或冒号前缀。
-  if (/[：:]|[\u3400-\u9fff]/.test(token)) return null;
-  // 单独发送时按官方码字符集收紧，避免把「登录码：12345」这种手输当码。
-  if (strict && !/^[A-Za-z0-9_>+~=-]+$/.test(token)) return null;
+/** 登录码最终提交前统一过滤：只保留 [a-zA-Z0-9_]，空格/标点/中文全部剔除。 */
+export function normalizeTgLoginCodeForUse(raw: unknown): string {
+  return String(raw ?? "").replace(/[^a-zA-Z0-9_]/g, "");
+}
+
+function normalizeLoginCodeToken(raw: string): string | null {
+  const token = normalizeTgLoginCodeForUse(raw);
+  // 长度限制只为防止误吞整段正文；字符集已在 normalizeTgLoginCodeForUse 收敛。
+  if (!token || token.length < 4 || token.length > 64) return null;
   return token;
 }
 
@@ -57,10 +54,10 @@ function fromCodeEntities(text: string, entities: MessageEntity[] | undefined): 
 function fromFixedNoticeText(text: string): string | null {
   const index = text.indexOf(TG_WEB_LOGIN_NOTICE);
   if (index < 0) return null;
-  // 固定文案后紧跟的唯一一段就是码；同行或下一行都能取到。
+  // 固定文案后紧跟的第一行就是码；同行或下一行都能取到，行内空格由最终过滤清除。
   const rest = text.slice(index + TG_WEB_LOGIN_NOTICE.length);
-  const inline = rest.match(/^\s*([^\s]+)/);
-  return inline?.[1] ? normalizeLoginCodeToken(inline[1]) : null;
+  const line = rest.match(/^\s*([^\r\n]+)/);
+  return line?.[1] ? normalizeLoginCodeToken(line[1]) : null;
 }
 
 export function extractTgWebLoginCode(
@@ -75,24 +72,18 @@ export function extractTgWebLoginCode(
   // 2) 全文纯文本粘贴（实体丢失）：只认官方固定文案，不做中文标签兼容。
   const fromNotice = fromFixedNoticeText(text);
   if (fromNotice) return fromNotice;
-  // 3) 单独发送登录码：必须是一整段 token；纯数字手输不再特殊兼容。
-  const standalone = normalizeLoginCodeToken(text, true);
-  if (!standalone || /^\d+$/.test(standalone)) return null;
-  return standalone;
+  // 3) 单独发送登录码：按 [a-zA-Z0-9_] 过滤后作为最终提交值。
+  return normalizeLoginCodeToken(text);
 }
 
 /**
- * 手机号归一化（管理端向导与机器人流程共用）：去空白/连字符/括号，
+ * 手机号归一化（管理端向导与机器人流程共用）：只保留 [0-9]，
  * 校验国际格式 7-15 位数字，统一补 + 前缀。不合法返回 null。
  */
 export function normalizeApplyPhone(raw: unknown): string | null {
-  const phone = String(raw ?? "")
-    .trim()
-    .replace(/[\s()-]/g, "");
-  if (!/^\+?\d{7,15}$/.test(phone)) return null;
-  const digits = phone.replace(/^\+/, "");
+  const digits = String(raw ?? "").replace(/[^0-9]/g, "");
   // E.164：国家代码不能以 0 开头，总位数 7-15。
-  if (!digits || digits.startsWith("0")) return null;
+  if (!/^\d{7,15}$/.test(digits) || digits.startsWith("0")) return null;
   return `+${digits}`;
 }
 
@@ -118,10 +109,7 @@ export function extractPhoneNumber(
   }
   const fromContact = normalizeApplyPhone(contactPhone);
   if (fromContact) return fromContact;
-  // 手输必须带 +；联系人卡片由 Telegram 提供，允许不带 + 的本地号码归一化。
-  const manual = String(messageText ?? "").trim();
-  if (!manual.startsWith("+")) return null;
-  return normalizeApplyPhone(manual);
+  return normalizeApplyPhone(messageText);
 }
 
 /**

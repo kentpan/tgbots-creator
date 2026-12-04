@@ -82,6 +82,26 @@ export function ensureApiLogsTable(): Promise<void> {
         "duration_ms" INTEGER,
         "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
       )`);
+      const columns = await queryAll<{ name: string }>(`PRAGMA table_info("api_logs")`);
+      const existing = new Set(columns.map((column) => column.name));
+      const requiredColumns: [string, string][] = [
+        ["category", "TEXT NOT NULL DEFAULT ''"],
+        ["bot_id", "TEXT"],
+        ["bot_label", "TEXT"],
+        ["method", "TEXT NOT NULL DEFAULT ''"],
+        ["ok", "INTEGER NOT NULL DEFAULT 1"],
+        ["status_code", "INTEGER"],
+        ["request_payload", "TEXT"],
+        ["response_body", "TEXT"],
+        ["error", "TEXT"],
+        ["duration_ms", "INTEGER"],
+        ["created_time", "TEXT NOT NULL DEFAULT ''"],
+      ];
+      for (const [column, definition] of requiredColumns) {
+        if (!existing.has(column)) {
+          await executeRun(`ALTER TABLE "api_logs" ADD COLUMN "${column}" ${definition}`);
+        }
+      }
       await executeRun(`CREATE INDEX IF NOT EXISTS "api_logs_created_idx" ON "api_logs" ("created_time")`);
       await executeRun(`CREATE INDEX IF NOT EXISTS "api_logs_category_idx" ON "api_logs" ("category")`);
     })().catch((error) => {

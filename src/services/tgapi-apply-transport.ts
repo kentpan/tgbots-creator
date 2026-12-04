@@ -16,6 +16,7 @@ import {
   proxyGetApp,
   proxyCreateApp,
 } from "@/services/tgapi-proxy";
+import { normalizeTgLoginCodeForUse } from "@/services/tgapi-flow-text";
 
 export type TgApiFlowTransport =
   | { mode: "direct" }
@@ -71,8 +72,12 @@ export async function verifyTgApiLoginCode(
   code: string,
   transport: TgApiFlowTransport,
 ): Promise<TgApiFlowLoginResult> {
+  const normalizedCode = normalizeTgLoginCodeForUse(code);
+  if (!normalizedCode) {
+    return { ok: false, cookie: "", error: "登录码格式无效", transport };
+  }
   if (transport.mode === "proxy") {
-    const result = await proxyVerifyCode(phone, randomHash, code, transport.cookies);
+    const result = await proxyVerifyCode(phone, randomHash, normalizedCode, transport.cookies);
     if (!result.ok) {
       return { ok: false, cookie: "", error: result.error, transport: { ...transport, cookies: result.cookies } };
     }
@@ -83,7 +88,7 @@ export async function verifyTgApiLoginCode(
       transport: { mode: "proxy", stelToken: result.stelToken, cookies: result.cookies },
     };
   }
-  const result = await loginStepGetStelCookie(phone, randomHash, code);
+  const result = await loginStepGetStelCookie(phone, randomHash, normalizedCode);
   return { ...result, transport };
 }
 

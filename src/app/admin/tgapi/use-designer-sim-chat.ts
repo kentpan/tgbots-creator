@@ -118,6 +118,7 @@ export function useDesignerSimChat({
       if (action.type !== "tgapi_func") return;
       const func = action.tgapi_func ?? "start";
       const flow = simFlow.current;
+      const texts = simLang === "zh" ? TGAPI_TEXTS_ZH : TGAPI_TEXTS_EN;
       const response = slotText(action.tgapi_response);
       if (response) {
         simRef.current?.appendMessage("dm", {
@@ -151,7 +152,6 @@ export function useDesignerSimChat({
         }
         // 2. 解锁门禁（每按钮可选；任意按钮通过后所有按钮不再需要验证）—— 唯一门禁提示
         if (action.tgapi_unlock === true && !flow.unlocked) {
-          const texts = simLang === "zh" ? TGAPI_TEXTS_ZH : TGAPI_TEXTS_EN;
           flow.stage = "unlock";
           flow.pendingSuccess = action.tgapi_success;
           flow.pendingFail = action.tgapi_fail;

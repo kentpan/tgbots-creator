@@ -101,6 +101,16 @@ function prettyJson(text: string | null): string {
   }
 }
 
+async function readJson<T>(response: Response, label: string): Promise<T> {
+  const text = await response.text();
+  if (!text) throw new Error(`${label} 返回空响应（HTTP ${response.status}）`);
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`${label} 返回非 JSON（HTTP ${response.status}）：${text.slice(0, 200)}`);
+  }
+}
+
 export function ApiLogsClient() {
   const [stats, setStats] = useState<ApiLogStats | null>(null);
   const [logs, setLogs] = useState<ApiLogRow[]>([]);
@@ -114,6 +124,7 @@ export function ApiLogsClient() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
 
   /**
@@ -126,7 +137,7 @@ export function ApiLogsClient() {
     setDetailLoading(true);
     try {
       const response = await fetch(`/api/admin/api-logs/${row.id}`, { cache: "no-store" });
-      const payload = (await response.json()) as { ok: boolean; log?: ApiLogRow; error?: string };
+      const payload = await readJson<{ ok: boolean; log?: ApiLogRow; error?: string }>(response, "日志详情");
       if (payload.ok && payload.log) {
         setDetail(payload.log);
       } else {
@@ -140,9 +151,15 @@ export function ApiLogsClient() {
   }, []);
 
   const loadStats = useCallback(async () => {
-    const response = await fetch("/api/admin/api-logs/stats", { cache: "no-store" });
-    const payload = await response.json();
-    if (payload.ok) setStats(payload.stats as ApiLogStats);
+    try {
+      const response = await fetch("/api/admin/api-logs/stats", { cache: "no-store" });
+      const payload = await readJson<{ ok: boolean; stats?: ApiLogStats; error?: string }>(response, "日志统计");
+      if (!payload.ok) throw new Error(payload.error ?? "日志统计读取失败");
+      if (payload.stats) setStats(payload.stats);
+      setLoadError(null);
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : String(error));
+    }
   }, []);
 
   const loadLogs = useCallback(
@@ -157,12 +174,20 @@ export function ApiLogsClient() {
         if (category !== "all") params.set("category", category);
         if (query.trim()) params.set("q", query.trim());
         const response = await fetch(`/api/admin/api-logs?${params.toString()}`, { cache: "no-store" });
-        const payload = await response.json();
-        if (payload.ok) {
-          setLogs(payload.logs as ApiLogRow[]);
-          setTotal(payload.total as number);
-          setPage(payload.page as number);
-        }
+        const payload = await readJson<{
+          ok: boolean;
+          error?: string;
+          logs?: ApiLogRow[];
+          total?: number;
+          page?: number;
+        }>(response, "日志列表");
+        if (!payload.ok) throw new Error(payload.error ?? "日志列表读取失败");
+        setLogs(payload.logs ?? []);
+        setTotal(payload.total ?? 0);
+        setPage(payload.page ?? targetPage);
+        setLoadError(null);
+      } catch (error) {
+        setLoadError(error instanceof Error ? error.message : String(error));
       } finally {
         setLoading(false);
       }
@@ -187,7 +212,7 @@ export function ApiLogsClient() {
     setClearing(true);
     try {
       const response = await fetch("/api/admin/api-logs/clear", { method: "POST" });
-      const payload = await response.json();
+      const payload = await readJson<{ ok: boolean; error?: string; removed?: number }>(response, "清空日志");
       if (payload.ok) {
         setNotice({ ok: true, text: `API 日志已清空（共删除 ${payload.removed} 条记录）` });
         refreshAll();
@@ -300,6 +325,12 @@ export function ApiLogsClient() {
           />
         </div>
       </div>
+
+      {loadError ? (
+        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          API 日志读取失败：{loadError}
+        </div>
+      ) : null}
 
       {notice ? (
         <div
