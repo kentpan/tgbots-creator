@@ -442,7 +442,7 @@ export function TgApiMenuKeyboardDialog({
           {trigger}
         </button>
       </DialogTrigger>
-      <DialogContent className="flex h-[92vh] w-[96vw] max-w-[1560px] flex-col gap-0 overflow-hidden p-0 sm:max-w-[1560px]">
+      <DialogContent className="flex h-[92vh] w-[96vw] max-w-[1560px] flex-col gap-0 overflow-clip p-0 sm:max-w-[1560px]">
         <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle className="flex items-center gap-2">
             <ListTree className="h-5 w-5 text-primary" />
@@ -493,7 +493,25 @@ export function TgApiMenuKeyboardDialog({
                     ["#tgapi-text-config", "消息文案"],
                     ["#tgapi-interface-config", "菜单与键盘"],
                   ].map(([href, label]) => (
-                    <a key={href} href={href} className="shrink-0 rounded-lg px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
+                    <a
+                      key={href}
+                      href={href}
+                      onClick={(event) => {
+                        // 锚点默认行为会滚动祖先链上所有滚动容器（含弹窗卡片），导致弹窗头部/导航被裁掉。
+                        // 改为手动只滚内层配置区（与 bots 功能配置弹窗同一修复）。
+                        event.preventDefault();
+                        const target = document.getElementById(href.slice(1));
+                        const scroller = editorScrollRef.current;
+                        if (!target || !scroller) return;
+                        const top =
+                          target.getBoundingClientRect().top -
+                          scroller.getBoundingClientRect().top +
+                          scroller.scrollTop -
+                          56;
+                        scroller.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+                      }}
+                      className="shrink-0 rounded-lg px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
                       {label}
                     </a>
                   ))}
