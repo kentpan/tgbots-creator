@@ -1,6 +1,7 @@
 import type { Context, Keyboard as KeyboardMarkup, SessionFlavor } from "grammy";
 import type { Menu } from "@grammyjs/menu";
 import type { BotSessionData } from "./session-storage";
+import type { BotFeatureConfig } from "@/services/bot-feature-config";
 
 /**
  * 管理后台机器人的统一上下文：含 grammY session（支持外部存储：SQLite/D1/R2）。
@@ -23,4 +24,8 @@ export type BotContext = Context &
     startWelcomeText?: string;
     /** v3.0.2 文案配置中心：bots.config.texts 与默认值合并后的运行时文案表（services/bot-messages.ts） */
     botTexts?: Record<string, string>;
+    /** v3.0.6 群管家套件：当前机器人行 id（bots.id；主 bot 无行 id 时不注入 → 群管家指令优雅提示未启用） */
+    botId?: bigint;
+    /** v3.0.6 群管家套件：当前机器人功能面板配置（multi-runtime 注入；群管家指令按面板开关门禁） */
+    botFeature?: BotFeatureConfig;
   };

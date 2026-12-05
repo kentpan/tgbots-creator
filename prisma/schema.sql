@@ -380,3 +380,59 @@ CREATE INDEX IF NOT EXISTS idx_model_logs_workflow ON model_execution_logs(workf
 -- v3.0.1 机器人工厂独立装配配置
 CREATE TABLE IF NOT EXISTS bots_factory (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',bot_id INTEGER,config_json TEXT NOT NULL DEFAULT '{}',status TEXT NOT NULL DEFAULT 'draft',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE INDEX IF NOT EXISTS idx_bots_factory_updated ON bots_factory(updated_at DESC,id DESC);
+
+
+-- v3.0.6 群管家套件：签到积分（bot_points 聚合 + bot_checkins 每日签到流水）
+CREATE TABLE IF NOT EXISTS "bot_points" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "bot_id" INTEGER NOT NULL DEFAULT 0,
+  "chat_id" BIGINT NOT NULL,
+  "user_id" BIGINT NOT NULL,
+  "username" TEXT,
+  "first_name" TEXT,
+  "points" INTEGER NOT NULL DEFAULT 0,
+  "streak" INTEGER NOT NULL DEFAULT 0,
+  "best_streak" INTEGER NOT NULL DEFAULT 0,
+  "last_day" TEXT,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE("bot_id", "chat_id", "user_id")
+);
+CREATE TABLE IF NOT EXISTS "bot_checkins" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "bot_id" INTEGER NOT NULL DEFAULT 0,
+  "chat_id" BIGINT NOT NULL,
+  "user_id" BIGINT NOT NULL,
+  "day" TEXT NOT NULL,
+  "points_awarded" INTEGER NOT NULL DEFAULT 0,
+  "consecutive" INTEGER NOT NULL DEFAULT 1,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE("bot_id", "chat_id", "user_id", "day")
+);
+CREATE INDEX IF NOT EXISTS "idx_bot_points_rank" ON "bot_points"("bot_id", "chat_id", "points" DESC);
+
+-- v3.0.6 群管家套件：关键词自动回复（chat_id NULL = 机器人级全局规则）
+CREATE TABLE IF NOT EXISTS "bot_keywords" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "bot_id" INTEGER NOT NULL DEFAULT 0,
+  "chat_id" BIGINT,
+  "keyword" TEXT NOT NULL,
+  "match_type" TEXT NOT NULL DEFAULT 'contains',
+  "reply_text" TEXT NOT NULL,
+  "enabled" INTEGER NOT NULL DEFAULT 1,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_bot_keywords_bot" ON "bot_keywords"("bot_id", "enabled");
+
+-- v3.0.6 群管家套件：违规词防护（pattern 以 re: 前缀 = 正则，否则子串忽略大小写）
+CREATE TABLE IF NOT EXISTS "bot_badwords" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "bot_id" INTEGER NOT NULL DEFAULT 0,
+  "chat_id" BIGINT,
+  "pattern" TEXT NOT NULL,
+  "note" TEXT,
+  "enabled" INTEGER NOT NULL DEFAULT 1,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_bot_badwords_bot" ON "bot_badwords"("bot_id", "enabled");

@@ -39,6 +39,30 @@ export interface JoinVerifyFeatureConfig {
   override?: VerificationParams;
 }
 
+/** v3.0.6 群管家套件：签到积分面板（每日签到 + 连续奖励 + 积分排行） */
+export interface CheckinFeatureConfig {
+  enabled: boolean;
+  /** 每日基础积分（下限 1） */
+  basePoints: number;
+  /** 连续签到每日额外奖励（第 2 天起每多 1 天 +streakBonus） */
+  streakBonus: number;
+  /** 连续奖励封顶（bonus 总额上限） */
+  maxStreakBonus: number;
+}
+
+/** v3.0.6 群管家套件：关键词自动回复面板（规则存 bot_keywords，群内 /addkw 维护） */
+export interface KeywordsFeatureConfig {
+  enabled: boolean;
+}
+
+/** v3.0.6 群管家套件：违规词防护面板（bot_badwords，动作 delete/warn/both） */
+export interface ModerationFeatureConfig {
+  enabled: boolean;
+  action: "delete" | "warn" | "both";
+  /** 自定义警告文案；null = 使用默认文案 */
+  warnText: string | null;
+}
+
 export interface BotFeatureConfig {
   /** 内嵌按钮面板（menu_config 是否生效） */
   menu: { enabled: boolean };
@@ -64,6 +88,12 @@ export interface BotFeatureConfig {
    * 供指令触发的验证类交互（如自定义指令内嵌验证流程）读取。
    */
   commandInteraction: { privateReply: boolean; lockUser: boolean };
+  /** v3.0.6 群管家套件：签到积分面板 */
+  checkin: CheckinFeatureConfig;
+  /** v3.0.6 群管家套件：关键词自动回复面板 */
+  keywords: KeywordsFeatureConfig;
+  /** v3.0.6 群管家套件：违规词防护面板 */
+  moderation: ModerationFeatureConfig;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -108,6 +138,34 @@ function parseJoinVerify(raw: unknown, hasData: boolean): JoinVerifyFeatureConfi
     mode: cfg.mode === "direct" ? "direct" : "verify",
     methodId: methodIdRaw,
     override: parseVerificationOverride(cfg.override),
+  };
+}
+
+function parseCheckin(raw: unknown): CheckinFeatureConfig {
+  const cfg = asRecord(raw);
+  const toPositiveInt = (value: unknown, fallback: number): number => {
+    const parsed = typeof value === "number" ? value : Number(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : fallback;
+  };
+  return {
+    enabled: parseBoolean(cfg.enabled) ?? false,
+    basePoints: Math.max(1, toPositiveInt(cfg.basePoints, 5)),
+    streakBonus: toPositiveInt(cfg.streakBonus, 2),
+    maxStreakBonus: toPositiveInt(cfg.maxStreakBonus, 10),
+  };
+}
+
+function parseKeywords(raw: unknown): KeywordsFeatureConfig {
+  return { enabled: parseBoolean(asRecord(raw).enabled) ?? false };
+}
+
+function parseModeration(raw: unknown): ModerationFeatureConfig {
+  const cfg = asRecord(raw);
+  const action = cfg.action === "delete" || cfg.action === "warn" || cfg.action === "both" ? cfg.action : "both";
+  return {
+    enabled: parseBoolean(cfg.enabled) ?? false,
+    action,
+    warnText: typeof cfg.warnText === "string" && cfg.warnText.trim() ? cfg.warnText : null,
   };
 }
 
@@ -160,6 +218,9 @@ export function parseBotFeatureConfig(configRaw: string, hasMenuConfig: boolean)
       privateReply: asRecord(root.commandInteraction).privateReply === true,
       lockUser: asRecord(root.commandInteraction).lockUser === true,
     },
+    checkin: parseCheckin(root.checkin),
+    keywords: parseKeywords(root.keywords),
+    moderation: parseModeration(root.moderation),
   };
 }
 

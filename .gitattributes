@@ -1,0 +1,4 @@
+# .gitattributes（放仓库根目录）
+* text=auto eol=lf
+*.png binary
+*.ico binary

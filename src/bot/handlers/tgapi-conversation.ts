@@ -119,6 +119,9 @@ function parseBotFeatureConfigFallback(): BotFeatureConfig {
     gate: { enabled: false, verificationMethodId: null },
     joinVerify: { enabled: false, mode: "verify", methodId: null, override: {} },
     commandInteraction: { privateReply: false, lockUser: false },
+    checkin: { enabled: false, basePoints: 5, streakBonus: 2, maxStreakBonus: 10 },
+    keywords: { enabled: false },
+    moderation: { enabled: false, action: "both", warnText: null },
     interfaceMode: "inline",
   } as BotFeatureConfig;
 }

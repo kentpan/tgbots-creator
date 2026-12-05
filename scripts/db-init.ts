@@ -311,6 +311,72 @@ async function ensureMigrations(): Promise<void> {
   await executeRun(
     `CREATE UNIQUE INDEX IF NOT EXISTS "bot_sessions_scope_key" ON "bot_sessions"("scope", "session_key")`,
   );
+  // v3.0.6 群管家套件：签到积分（bot_points 聚合 + bot_checkins 每日签到流水）
+  await executeRun(
+    `CREATE TABLE IF NOT EXISTS "bot_points" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "bot_id" INTEGER NOT NULL DEFAULT 0,
+      "chat_id" BIGINT NOT NULL,
+      "user_id" BIGINT NOT NULL,
+      "username" TEXT,
+      "first_name" TEXT,
+      "points" INTEGER NOT NULL DEFAULT 0,
+      "streak" INTEGER NOT NULL DEFAULT 0,
+      "best_streak" INTEGER NOT NULL DEFAULT 0,
+      "last_day" TEXT,
+      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE("bot_id", "chat_id", "user_id")
+    )`,
+  );
+  await executeRun(
+    `CREATE TABLE IF NOT EXISTS "bot_checkins" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "bot_id" INTEGER NOT NULL DEFAULT 0,
+      "chat_id" BIGINT NOT NULL,
+      "user_id" BIGINT NOT NULL,
+      "day" TEXT NOT NULL,
+      "points_awarded" INTEGER NOT NULL DEFAULT 0,
+      "consecutive" INTEGER NOT NULL DEFAULT 1,
+      "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE("bot_id", "chat_id", "user_id", "day")
+    )`,
+  );
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_bot_points_rank" ON "bot_points"("bot_id", "chat_id", "points" DESC)`,
+  );
+  // v3.0.6 群管家套件：关键词自动回复（chat_id NULL = 机器人级全局规则）
+  await executeRun(
+    `CREATE TABLE IF NOT EXISTS "bot_keywords" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "bot_id" INTEGER NOT NULL DEFAULT 0,
+      "chat_id" BIGINT,
+      "keyword" TEXT NOT NULL,
+      "match_type" TEXT NOT NULL DEFAULT 'contains',
+      "reply_text" TEXT NOT NULL,
+      "enabled" INTEGER NOT NULL DEFAULT 1,
+      "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+  );
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_bot_keywords_bot" ON "bot_keywords"("bot_id", "enabled")`,
+  );
+  // v3.0.6 群管家套件：违规词防护（pattern 以 re: 前缀 = 正则，否则子串忽略大小写）
+  await executeRun(
+    `CREATE TABLE IF NOT EXISTS "bot_badwords" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "bot_id" INTEGER NOT NULL DEFAULT 0,
+      "chat_id" BIGINT,
+      "pattern" TEXT NOT NULL,
+      "note" TEXT,
+      "enabled" INTEGER NOT NULL DEFAULT 1,
+      "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+  );
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_bot_badwords_bot" ON "bot_badwords"("bot_id", "enabled")`,
+  );
   // v2.1.2 邀请链接台账：机器人创建的全部邀请链接统一落库（群组管理可查看/撤销）
   await executeRun(
     `CREATE TABLE IF NOT EXISTS "invite_links" (
@@ -839,6 +905,77 @@ export const BUILTIN_COMMANDS: { name: string; description: string; intro: strin
     intro:
       "仅管理员可用，在群组中回复要置顶的消息使用。调用 pinChatMessage 静默置顶（不提醒全体成员），需要机器人拥有「置顶消息」管理员权限。",
     sort: 23,
+  },
+  // ---- v3.0.6 群管家套件（签到积分 / 关键词自动回复 / 违规词防护）----
+  {
+    name: "checkin",
+    description: "每日签到",
+    intro:
+      "群管家签到积分指令。在群组中每日签到获得基础积分，连续签到叠加奖励分（北京时间为签到日界），同一自然日重复签到幂等提示。需在机器人「功能配置」开启签到积分面板。",
+    sort: 24,
+  },
+  {
+    name: "points",
+    description: "查询积分",
+    intro:
+      "群管家签到积分指令。查询当前群组内自己的总积分、连续签到天数、最佳连续天数与最近签到日期。需开启签到积分面板。",
+    sort: 25,
+  },
+  {
+    name: "rank",
+    description: "积分排行",
+    intro:
+      "群管家签到积分指令。展示当前群组积分 Top 10（前三名带奖牌标记），按积分降序。需开启签到积分面板。",
+    sort: 26,
+  },
+  {
+    name: "addpoints",
+    description: "调整积分（管理员）",
+    intro:
+      "群管家签到积分管理指令。回复目标用户的消息使用 /addpoints 50 加分或 /addpoints -10 扣分（总分下限 0）。权限为平台管理员或 Telegram 群管理员。",
+    sort: 27,
+  },
+  {
+    name: "addkw",
+    description: "添加关键词规则（管理员）",
+    intro:
+      "群管家关键词自动回复管理指令。用法 /addkw [exact|contains|regex] 关键词 | 回复文本，回复文本支持 {{name}}/{{id}}/{{chat}} 变量。需开启关键词自动回复面板。",
+    sort: 28,
+  },
+  {
+    name: "delkw",
+    description: "删除关键词规则（管理员）",
+    intro:
+      "群管家关键词自动回复管理指令。/delkw 关键词 或 /delkw #规则ID 删除本群规则（/listkw 可查看）。",
+    sort: 29,
+  },
+  {
+    name: "listkw",
+    description: "查看关键词规则",
+    intro:
+      "群管家关键词自动回复管理指令。列出本群全部关键词规则（含匹配方式与全局规则标记），删除用法见文末提示。",
+    sort: 30,
+  },
+  {
+    name: "addbad",
+    description: "添加违规词（管理员）",
+    intro:
+      "群管家违规词防护管理指令。/addbad 违规词 [备注] 添加子串匹配规则；以 re: 前缀书写正则（如 re:(加|卖)微[信药]）。命中后按面板配置删除/警告消息。",
+    sort: 31,
+  },
+  {
+    name: "delbad",
+    description: "删除违规词（管理员）",
+    intro:
+      "群管家违规词防护管理指令。/delbad 违规词 或 /delbad #ID 删除本群违规词（/listbad 可查看）。",
+    sort: 32,
+  },
+  {
+    name: "listbad",
+    description: "查看违规词",
+    intro:
+      "群管家违规词防护管理指令。列出本群全部违规词（含正则标记与全局规则标记），删除用法见文末提示。",
+    sort: 33,
   },
 ];
 

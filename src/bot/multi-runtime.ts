@@ -34,6 +34,9 @@ import { codeQuestion } from "./verification-question";
 import { registerAiSupport, type AiSupportConfig } from "./handlers/ai-support";
 import { registerBuiltinCommandHandlers } from "./handlers/builtin-commands";
 import { registerTgApiHandlers } from "./handlers/tgapi";
+import { registerCheckinBareText } from "./handlers/checkin";
+import { registerKeywordAutoReply } from "./handlers/keywords";
+import { registerBadwordModeration } from "./handlers/moderation";
 import { normalizeTgApiSection, type TgApiBotConfig } from "@/services/tgapi-config";
 import { buildSessionMiddleware } from "./session-storage";
 import { registerChatTracking } from "./chat-tracking";
@@ -482,6 +485,10 @@ async function registerBotCapabilities(
     ctx.startWelcomeText = typeof profile.welcomeText === "string" ? profile.welcomeText : undefined;
     // v3.0.2 文案配置中心：bots.config.texts 与默认值合并注入（handler 统一取 ctx.botTexts）
     ctx.botTexts = resolveBotTexts(profile.texts);
+    // v3.0.6 群管家套件：注入机器人行 id 与功能面板配置，供群管家指令运行时门禁
+    // （签到积分/关键词/违规词指令读 ctx.botId 落库、读 ctx.botFeature 判面板开关）
+    ctx.botId = botId;
+    ctx.botFeature = feature;
     await next();
   });
 
@@ -723,6 +730,15 @@ async function registerBotCapabilities(
     }
     bot.use(group);
   }
+
+  // v3.0.6 群管家套件：消息级处理器按功能面板开关装配（指令本体走内置指令库 +
+  // 指令菜单勾选，见 builtin-commands.ts）。顺序：签到裸词 → 关键词自动回复 →
+  // 违规词防护，三者命中即消费，未命中放行 next()（AI 客服等后续处理器不受影响）。
+  // 注意：违规词防护必须在签到/关键词之后装配不影响语义 —— 它命中即消费是为了
+  // 删除后的消息不再触发其它回复，非命中时一律放行。
+  registerCheckinBareText(bot, feature);
+  registerKeywordAutoReply(bot, feature);
+  registerBadwordModeration(bot, feature);
 
   const syncCommandList = library.map((item) => ({
     command: item.name,

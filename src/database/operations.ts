@@ -3188,3 +3188,423 @@ export async function saveTgApiBotUser(input: {
   );
   return getTgApiBotUser(input.botId, input.userId);
 }
+
+// ---------------------------------------------------------------------------
+// 群管家套件（v3.0.6）：签到积分 / 关键词自动回复 / 违规词防护
+// 表结构在 ensureGroupOpsTables 中惰性创建（node:sqlite 与 D1 双端幂等），
+// 与 prisma/schema.sql、prisma/sql-upgrade-v3.0.6.sql、db-init.ts ensureMigrations
+// 保持同一份 DDL 语义。
+// ---------------------------------------------------------------------------
+
+let groupOpsTablesReady: Promise<void> | null = null;
+
+export function ensureGroupOpsTables(): Promise<void> {
+  if (!groupOpsTablesReady) {
+    groupOpsTablesReady = (async () => {
+      await executeRun(`CREATE TABLE IF NOT EXISTS "bot_points" (
+        "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        "bot_id" INTEGER NOT NULL DEFAULT 0,
+        "chat_id" BIGINT NOT NULL,
+        "user_id" BIGINT NOT NULL,
+        "username" TEXT,
+        "first_name" TEXT,
+        "points" INTEGER NOT NULL DEFAULT 0,
+        "streak" INTEGER NOT NULL DEFAULT 0,
+        "best_streak" INTEGER NOT NULL DEFAULT 0,
+        "last_day" TEXT,
+        "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE("bot_id", "chat_id", "user_id")
+      )`);
+      await executeRun(`CREATE TABLE IF NOT EXISTS "bot_checkins" (
+        "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        "bot_id" INTEGER NOT NULL DEFAULT 0,
+        "chat_id" BIGINT NOT NULL,
+        "user_id" BIGINT NOT NULL,
+        "day" TEXT NOT NULL,
+        "points_awarded" INTEGER NOT NULL DEFAULT 0,
+        "consecutive" INTEGER NOT NULL DEFAULT 1,
+        "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE("bot_id", "chat_id", "user_id", "day")
+      )`);
+      await executeRun(`CREATE INDEX IF NOT EXISTS "idx_bot_points_rank" ON "bot_points"("bot_id", "chat_id", "points" DESC)`);
+      await executeRun(`CREATE TABLE IF NOT EXISTS "bot_keywords" (
+        "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        "bot_id" INTEGER NOT NULL DEFAULT 0,
+        "chat_id" BIGINT,
+        "keyword" TEXT NOT NULL,
+        "match_type" TEXT NOT NULL DEFAULT 'contains',
+        "reply_text" TEXT NOT NULL,
+        "enabled" INTEGER NOT NULL DEFAULT 1,
+        "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+      await executeRun(`CREATE INDEX IF NOT EXISTS "idx_bot_keywords_bot" ON "bot_keywords"("bot_id", "enabled")`);
+      await executeRun(`CREATE TABLE IF NOT EXISTS "bot_badwords" (
+        "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        "bot_id" INTEGER NOT NULL DEFAULT 0,
+        "chat_id" BIGINT,
+        "pattern" TEXT NOT NULL,
+        "note" TEXT,
+        "enabled" INTEGER NOT NULL DEFAULT 1,
+        "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+      await executeRun(`CREATE INDEX IF NOT EXISTS "idx_bot_badwords_bot" ON "bot_badwords"("bot_id", "enabled")`);
+    })().catch((error) => {
+      groupOpsTablesReady = null;
+      throw error;
+    });
+  }
+  return groupOpsTablesReady;
+}
+
+export interface CheckinPointsRow {
+  id: bigint;
+  botId: bigint;
+  chatId: bigint;
+  userId: bigint;
+  username: string | null;
+  firstName: string | null;
+  points: number;
+  streak: number;
+  bestStreak: number;
+  lastDay: string | null;
+  updatedTime: Date;
+}
+
+function mapCheckinPointsRow(row: Record<string, unknown>): CheckinPointsRow {
+  return {
+    id: toBigInt(row.id),
+    botId: toBigInt(row.bot_id),
+    chatId: toBigInt(row.chat_id),
+    userId: toBigInt(row.user_id),
+    username: (row.username as string | null) ?? null,
+    firstName: (row.first_name as string | null) ?? null,
+    points: toNumber(row.points),
+    streak: toNumber(row.streak),
+    bestStreak: toNumber(row.best_streak),
+    lastDay: (row.last_day as string | null) ?? null,
+    updatedTime: toDate(row.updated_time),
+  };
+}
+
+function mapCheckinPointsRowNullable(row: Record<string, unknown> | null): CheckinPointsRow | null {
+  return row ? mapCheckinPointsRow(row) : null;
+}
+
+export interface RecordCheckinInput {
+  botId: bigint;
+  chatId: bigint;
+  userId: bigint;
+  username: string | null;
+  firstName: string | null;
+  /** 签到日（Asia/Shanghai，YYYY-MM-DD，由 handler 计算传入） */
+  day: string;
+  /** 签到日前一天（用于连续天数判定） */
+  yesterday: string;
+  basePoints: number;
+  streakBonus: number;
+  maxStreakBonus: number;
+}
+
+export interface RecordCheckinResult {
+  /** 当天已签到（幂等返回当前积分状态） */
+  already: boolean;
+  awarded: number;
+  points: number;
+  streak: number;
+}
+
+/**
+ * 每日签到（幂等）：bot_checkins 按 (bot, chat, user, day) 唯一，重复签到零副作用；
+ * bot_points 聚合行维护总积分与连续天数（last_day === yesterday → streak+1，否则重置为 1）。
+ */
+export async function recordCheckin(input: RecordCheckinInput): Promise<RecordCheckinResult> {
+  await ensureGroupOpsTables();
+  const insert = await executeRun(
+    `INSERT INTO bot_checkins (bot_id, chat_id, user_id, day, points_awarded, consecutive, created_time)
+     VALUES (?, ?, ?, ?, 0, 1, ?)
+     ON CONFLICT(bot_id, chat_id, user_id, day) DO NOTHING`,
+    [Number(input.botId), Number(input.chatId), Number(input.userId), input.day, dateText(new Date())],
+  );
+  if (insert.changes === 0) {
+    const existing = await getCheckinPointsRow(input.botId, input.chatId, input.userId);
+    return {
+      already: true,
+      awarded: 0,
+      points: existing?.points ?? 0,
+      streak: existing?.streak ?? 0,
+    };
+  }
+  const previous = await getCheckinPointsRow(input.botId, input.chatId, input.userId);
+  const consecutive = previous?.lastDay === input.yesterday ? (previous?.streak ?? 0) + 1 : 1;
+  const bonus =
+    consecutive > 1
+      ? Math.min((consecutive - 1) * Math.max(0, input.streakBonus), Math.max(0, input.maxStreakBonus))
+      : 0;
+  const awarded = Math.max(1, input.basePoints) + bonus;
+  await executeRun(
+    `INSERT INTO bot_points (bot_id, chat_id, user_id, username, first_name, points, streak, best_streak, last_day, updated_time)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(bot_id, chat_id, user_id) DO UPDATE SET
+       username = excluded.username,
+       first_name = excluded.first_name,
+       points = bot_points.points + excluded.points,
+       streak = excluded.streak,
+       best_streak = MAX(bot_points.best_streak, excluded.best_streak),
+       last_day = excluded.last_day,
+       updated_time = excluded.updated_time`,
+    [
+      Number(input.botId),
+      Number(input.chatId),
+      Number(input.userId),
+      input.username,
+      input.firstName,
+      awarded,
+      consecutive,
+      consecutive,
+      input.day,
+      dateText(new Date()),
+    ],
+  );
+  const row = await getCheckinPointsRow(input.botId, input.chatId, input.userId);
+  return {
+    already: false,
+    awarded,
+    points: row?.points ?? awarded,
+    streak: row?.streak ?? consecutive,
+  };
+}
+
+/** 查询个人积分聚合行 */
+export async function getCheckinPointsRow(
+  botId: bigint,
+  chatId: bigint,
+  userId: bigint,
+): Promise<CheckinPointsRow | null> {
+  await ensureGroupOpsTables();
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT * FROM bot_points WHERE bot_id = ? AND chat_id = ? AND user_id = ?`,
+    [Number(botId), Number(chatId), Number(userId)],
+  );
+  return mapCheckinPointsRowNullable(row);
+}
+
+/** 本群积分排行（Top N，按积分降序） */
+export async function listTopPoints(
+  botId: bigint,
+  chatId: bigint,
+  limit = 10,
+): Promise<CheckinPointsRow[]> {
+  await ensureGroupOpsTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT * FROM bot_points WHERE bot_id = ? AND chat_id = ? ORDER BY points DESC, updated_time ASC LIMIT ?`,
+    [Number(botId), Number(chatId), Math.min(50, Math.max(1, limit))],
+  );
+  return rows.map(mapCheckinPointsRow);
+}
+
+/** 管理员调整积分（delta 可为负，总分下限 0） */
+export async function adjustPoints(input: {
+  botId: bigint;
+  chatId: bigint;
+  userId: bigint;
+  username: string | null;
+  firstName: string | null;
+  delta: number;
+}): Promise<CheckinPointsRow | null> {
+  await ensureGroupOpsTables();
+  await executeRun(
+    `INSERT INTO bot_points (bot_id, chat_id, user_id, username, first_name, points, streak, best_streak, last_day, updated_time)
+     VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, ?)
+     ON CONFLICT(bot_id, chat_id, user_id) DO UPDATE SET
+       username = COALESCE(excluded.username, bot_points.username),
+       first_name = COALESCE(excluded.first_name, bot_points.first_name),
+       points = MAX(0, bot_points.points + excluded.points),
+       updated_time = excluded.updated_time`,
+    [
+      Number(input.botId),
+      Number(input.chatId),
+      Number(input.userId),
+      input.username,
+      input.firstName,
+      Math.trunc(input.delta),
+      dateText(new Date()),
+    ],
+  );
+  return getCheckinPointsRow(input.botId, input.chatId, input.userId);
+}
+
+// ---------------------------------------------------------------------------
+// 群管家套件 · 关键词自动回复（bot_keywords）
+// ---------------------------------------------------------------------------
+
+export interface KeywordRow {
+  id: bigint;
+  botId: bigint;
+  /** NULL = 机器人级全局规则 */
+  chatId: bigint | null;
+  keyword: string;
+  matchType: "exact" | "contains" | "regex";
+  replyText: string;
+  enabled: boolean;
+}
+
+function mapKeywordRow(row: Record<string, unknown>): KeywordRow {
+  const matchType = row.match_type === "exact" || row.match_type === "regex" ? row.match_type : "contains";
+  return {
+    id: toBigInt(row.id),
+    botId: toBigInt(row.bot_id),
+    chatId: row.chat_id === null || row.chat_id === undefined ? null : toBigInt(row.chat_id),
+    keyword: String(row.keyword ?? ""),
+    matchType,
+    replyText: String(row.reply_text ?? ""),
+    enabled: toBoolean(row.enabled),
+  };
+}
+
+/** 加载生效关键词规则：本群规则在前、机器人全局规则在后，同类内 id 升序（先配置先匹配） */
+export async function listEnabledKeywords(
+  botId: bigint,
+  chatId: bigint,
+  options?: { includeDisabled?: boolean },
+): Promise<KeywordRow[]> {
+  await ensureGroupOpsTables();
+  const enabledFilter = options?.includeDisabled ? "" : " AND enabled = 1";
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT * FROM bot_keywords WHERE bot_id = ?${enabledFilter} AND (chat_id = ? OR chat_id IS NULL)
+     ORDER BY CASE WHEN chat_id IS NULL THEN 1 ELSE 0 END, id ASC`,
+    [Number(botId), Number(chatId)],
+  );
+  return rows.map(mapKeywordRow);
+}
+
+export async function createKeyword(input: {
+  botId: bigint;
+  /** NULL = 全局规则（管理后台维护，聊天内指令固定传入当前群） */
+  chatId: bigint | null;
+  keyword: string;
+  matchType: "exact" | "contains" | "regex";
+  replyText: string;
+  enabled?: boolean;
+}): Promise<KeywordRow | null> {
+  await ensureGroupOpsTables();
+  const now = dateText(new Date());
+  const result = await executeRun(
+    `INSERT INTO bot_keywords (bot_id, chat_id, keyword, match_type, reply_text, enabled, created_time, updated_time)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      Number(input.botId),
+      input.chatId === null ? null : Number(input.chatId),
+      input.keyword,
+      input.matchType,
+      input.replyText,
+      input.enabled === false ? 0 : 1,
+      now,
+      now,
+    ],
+  );
+  const row = await queryOne<Record<string, unknown>>(`SELECT * FROM bot_keywords WHERE id = ?`, [
+    result.lastInsertRowid,
+  ]);
+  return mapKeywordRowNullable(row);
+}
+
+function mapKeywordRowNullable(row: Record<string, unknown> | null): KeywordRow | null {
+  return row ? mapKeywordRow(row) : null;
+}
+
+/** 删除关键词规则（按规则主键；chatId 传入时必须同群才允许删，防跨群误删） */
+export async function deleteKeyword(botId: bigint, id: bigint, chatId?: bigint): Promise<boolean> {
+  await ensureGroupOpsTables();
+  const params: SqlParam[] = [Number(botId), Number(id)];
+  let sql = `DELETE FROM bot_keywords WHERE bot_id = ? AND id = ?`;
+  if (chatId !== undefined) {
+    sql += ` AND chat_id = ?`;
+    params.push(Number(chatId));
+  }
+  const result = await executeRun(sql, params);
+  return result.changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// 群管家套件 · 违规词防护（bot_badwords）
+// ---------------------------------------------------------------------------
+
+export interface BadwordRow {
+  id: bigint;
+  botId: bigint;
+  /** NULL = 机器人级全局规则 */
+  chatId: bigint | null;
+  /** `re:` 前缀 = 正则匹配，否则子串忽略大小写 */
+  pattern: string;
+  note: string | null;
+  enabled: boolean;
+}
+
+function mapBadwordRow(row: Record<string, unknown>): BadwordRow {
+  return {
+    id: toBigInt(row.id),
+    botId: toBigInt(row.bot_id),
+    chatId: row.chat_id === null || row.chat_id === undefined ? null : toBigInt(row.chat_id),
+    pattern: String(row.pattern ?? ""),
+    note: (row.note as string | null) ?? null,
+    enabled: toBoolean(row.enabled),
+  };
+}
+
+/** 加载生效违规词：本群规则在前、机器人全局规则在后 */
+export async function listEnabledBadwords(
+  botId: bigint,
+  chatId: bigint,
+  options?: { includeDisabled?: boolean },
+): Promise<BadwordRow[]> {
+  await ensureGroupOpsTables();
+  const enabledFilter = options?.includeDisabled ? "" : " AND enabled = 1";
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT * FROM bot_badwords WHERE bot_id = ?${enabledFilter} AND (chat_id = ? OR chat_id IS NULL)
+     ORDER BY CASE WHEN chat_id IS NULL THEN 1 ELSE 0 END, id ASC`,
+    [Number(botId), Number(chatId)],
+  );
+  return rows.map(mapBadwordRow);
+}
+
+export async function createBadword(input: {
+  botId: bigint;
+  chatId: bigint | null;
+  pattern: string;
+  note: string | null;
+  enabled?: boolean;
+}): Promise<BadwordRow | null> {
+  await ensureGroupOpsTables();
+  const now = dateText(new Date());
+  const result = await executeRun(
+    `INSERT INTO bot_badwords (bot_id, chat_id, pattern, note, enabled, created_time, updated_time)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      Number(input.botId),
+      input.chatId === null ? null : Number(input.chatId),
+      input.pattern,
+      input.note,
+      input.enabled === false ? 0 : 1,
+      now,
+      now,
+    ],
+  );
+  const row = await queryOne<Record<string, unknown>>(`SELECT * FROM bot_badwords WHERE id = ?`, [
+    result.lastInsertRowid,
+  ]);
+  return row ? mapBadwordRow(row) : null;
+}
+
+export async function deleteBadword(botId: bigint, id: bigint, chatId?: bigint): Promise<boolean> {
+  await ensureGroupOpsTables();
+  const params: SqlParam[] = [Number(botId), Number(id)];
+  let sql = `DELETE FROM bot_badwords WHERE bot_id = ? AND id = ?`;
+  if (chatId !== undefined) {
+    sql += ` AND chat_id = ?`;
+    params.push(Number(chatId));
+  }
+  const result = await executeRun(sql, params);
+  return result.changes > 0;
+}

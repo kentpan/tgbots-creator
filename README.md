@@ -29,6 +29,7 @@ Telegram 群组验证机器人 TGuard 的 Next.js 全栈复刻版：Web 验证�
 - 🐟 闲鱼发卡平台默认域名切换（v1.1.4）：外部验证/发货测试默认地址全部由 `xianyu-admin.pages.dev` 切换为 `https://xianyu.mfzl.cn`（模拟加群验证 API、模拟发货接口、测试页默认值与占位符、数据库验证方式配置），实测新域名直连 3s 内响应，验证通过 → 自动批准入群全流程 E2E 复测通过
 - 🛠️ 验证交互三连修复（v1.1.4）：① 私聊第二次输码无响应根治——Telegram 隐私模式只作用于群聊，私聊「必须回复机器人消息」的门槛整体移除，验证会话存续期间私聊任何文本都会进入校验并必有回音；② 验证提示消息裸显 HTML 根治——stateless-question 隐形后缀（`<a href="http://t.me/#tgcode#">` 锚点）此前漏传 `parse_mode=HTML` 导致原样裸显，现按官方 `replyWithHTML` 同款以 HTML 模式发送并禁用 t.me 链接预览卡片，真实 Telegram API 实测可见文本干净、回复匹配实体完好；③ 超时不再静默——验证清理循环与主 bot 解耦（此前主 bot 未配置或全局 webhook 模式时清理循环永不启动，超时会话无人处理），过期会话处理时私聊发送「⏰ 验证超时…已拒绝申请/已移出群组」+「🔄 申请加群」按钮让用户一键重新发起，回复已失效的验证提示也会得到「已完成/已失效」明确反馈（无按钮不弹、绝不石沉大海）
 - 🪝 Webhook 正式域名落地 + 通知层防御（v1.1.5）：① 随包全局配置直接生效 `tgbots.ccwu.cc`（正式发布域名）+ 全局传输模式 `webhook`——部署即用 Telegram 可回调的公网入口，无需再手工配置（实测：代理出站 setWebhook 到达 Telegram 校验层、webhook 签名回调、chat_join_request → 建会话 → 私聊发码 → 输码 → 外部卡密 API 核验（业务响应透传「卡密不存在」）→ 尝试用尽失效并拒绝申请，全链路逐环实测通过）；② 验证结果文案与「🔄 申请加群」按钮的私聊发送增加防御——用户拉黑 bot / Telegram 瞬时错误时记录详细错误并继续发送重新入群按钮，不再让通知层失败中断整个 webhook 处理（「输入验证码后无反应」同类根因消除）；③ 打包前测试数据清理（preview_user 测试会话/申请不入包），随包数据库仅保留真实配置与用户数据
+- 🧰 群管家套件（v3.0.6）：面向中文社群运营的三件套，按机器人「功能配置」面板逐个开启——①签到积分（`/checkin` `/points` `/rank` + 裸词「签到/积分/排行」，连续签到奖励、幂等日签、`/addpoints` 管理员调分）；②关键词自动回复（`/addkw` `/delkw` `/listkw`，exact/contains/regex 三种匹配 + 全局规则 + 变量渲染，规则缓存 15s）；③违规词防护（`/addbad` `/delbad` `/listbad`，`re:` 前缀正则、动作 delete/warn/both、管理员豁免）。数据层双运行时幂等（D1/SQLite 惰性建表 + `sql-upgrade-v3.0.6.sql`），指令库种子扩至 33 条，缺省配置全部关闭、升级零行为变化（`scripts/smoke-groupops.ts` 25 项断言回归）
 
 ## 🚀 快速开始
 
@@ -102,6 +103,32 @@ D1/KV/R2 绑定自动从 `globalThis`、`process.env` 或 `@cloudflare/next-on-p
 2. 后台「群组管理」为群组绑定该方法并启用（也可直接在「机器人测试 → 模拟加群申请」弹窗中配置，自动保存到群组绑定的验证方式）
 3. 用户申请加群 → Bot 让其回复验证码 → Bot 携带 `Authorization: Bearer <api_key>` 调用外部 API → 按响应判定并自动批准/拒绝（可配置最大尝试次数）
 4. 卡密字段兼容：请求体/查询参数中承载卡密的字段名支持 `code / card / key`（验证码 API 同样兼容）；验证失败时外部 API 返回的 `msg/error/message` 原因会透传给用户
+
+## 🧰 群管家套件（v3.0.6）
+
+面向中文社群运营的三个按机器人开关的功能面板（机器人管理 → 功能配置，对应 `bots.config` JSON）：
+
+```json
+{
+  "checkin":   { "enabled": true, "basePoints": 5, "streakBonus": 2, "maxStreakBonus": 10 },
+  "keywords":  { "enabled": true },
+  "moderation": { "enabled": true, "action": "both", "warnText": "⚠️ 请遵守群规，违规内容已移除。" }
+}
+```
+
+| 面板 | 指令（内置指令库勾选后注册） | 说明 |
+| --- | --- | --- |
+| 签到积分 | `/checkin` `/points` `/rank` `/addpoints`（管理员） | 裸词「签到 / 打卡 / 积分 / 排行」同样触发；北京时间为签到日界，同日重复签到幂等；连续奖励 = base + min((streak-1)×streakBonus, maxStreakBonus)；积分与连续天数按 (bot, chat, user) 维度存储 |
+| 关键词自动回复 | `/addkw` `/delkw` `/listkw`（群管理员） | 匹配方式 exact/contains/regex；本群规则优先于机器人全局规则（chat_id NULL），先配置先匹配；回复文本支持 `{{name}}` `{{id}}` `{{chat}}` 变量；规则进程内缓存 15s，增删即时失效 |
+| 违规词防护 | `/addbad` `/delbad` `/listbad`（群管理员） | 默认子串忽略大小写，`re:` 前缀为正则；动作 delete（删消息）/warn（群内警告）/both（默认）；平台管理员与 Telegram 群管理员豁免；缺「删除消息」权限时自动降级为仅警告 |
+
+行为约定：
+
+- 指令注册仍走「⌨️ 指令菜单」勾选（bots.config.commandIds 唯一来源）；功能面板开关控制消息级处理器（裸词匹配 / 自动回复 / 违规词过滤）是否装配。
+- 主 bot（无 bots 行 id）与未开启面板的机器人：指令回复优雅提示「未启用」，绝不假执行。
+- 权限：用户级指令全员可用；管理指令在 handler 内自校验（平台管理员 ∪ Telegram 群管理员）。
+- 数据表 `bot_points` / `bot_checkins` / `bot_keywords` / `bot_badwords`：双运行时惰性幂等建表（`ensureGroupOpsTables`），D1 走 `sql-upgrade-v3.0.6.sql`。
+- 回归：`npx tsx scripts/smoke-groupops.ts`（25 项断言，独立临时库）。
 
 ## 🔌 API
 

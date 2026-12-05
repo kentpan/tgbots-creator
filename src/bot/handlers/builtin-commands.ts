@@ -3,6 +3,9 @@ import type { BotContext } from "../context";
 import { adminOnly, isAdmin } from "../filters";
 import { mainMenu } from "../menus";
 import { cmdStart, cmdHelp, cmdStats, cmdApi } from "./admin";
+import { cmdCheckin, cmdPoints, cmdRank, cmdAddPoints } from "./checkin";
+import { cmdAddKeyword, cmdDeleteKeyword, cmdListKeywords } from "./keywords";
+import { cmdAddBadword, cmdDeleteBadword, cmdListBadwords } from "./moderation";
 import { APP_VERSION } from "@/lib/app-version";
 import { getGlobalStats } from "@/database/operations";
 import { config } from "@/config/settings";
@@ -478,6 +481,20 @@ export const BUILTIN_COMMAND_REGISTRY: Record<string, BuiltinCommandHandler> = {
   warn: { handler: cmdWarn, adminOnly: true, groupOnly: true },
   warns: { handler: cmdWarns, adminOnly: true, groupOnly: true },
   pin: { handler: cmdPin, adminOnly: true, groupOnly: true },
+  // v3.0.6 群管家套件：签到积分 / 关键词自动回复 / 违规词防护。
+  // 权限策略：指令本体不设 adminOnly（群管理员也应可用，中间件只认平台管理员），
+  // 管理动作在 handler 内部用 isGroupOpsAdmin 自校验（平台管理员 ∪ Telegram 群管理员）；
+  // 功能开关由 resolveGroupOpsGate 按 ctx.botFeature 运行时门禁（未启用 → 优雅提示）。
+  checkin: { handler: cmdCheckin },
+  points: { handler: cmdPoints },
+  rank: { handler: cmdRank },
+  addpoints: { handler: cmdAddPoints },
+  addkw: { handler: cmdAddKeyword },
+  delkw: { handler: cmdDeleteKeyword },
+  listkw: { handler: cmdListKeywords },
+  addbad: { handler: cmdAddBadword },
+  delbad: { handler: cmdDeleteBadword },
+  listbad: { handler: cmdListBadwords },
 };
 
 /**
