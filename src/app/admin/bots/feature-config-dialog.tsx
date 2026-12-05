@@ -73,6 +73,10 @@ interface FeatureDraft {
   gateCommandsRequired: boolean;
   joinVerifyEnabled: boolean;
   gateEnabled: boolean;
+  /** v3.0.6 群管家套件三面板开关（参数字段 uncontrolled 直接随表单提交） */
+  checkinEnabled: boolean;
+  keywordsEnabled: boolean;
+  moderationEnabled: boolean;
 }
 
 function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
@@ -85,6 +89,9 @@ function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
       gateCommandsRequired: false,
       joinVerifyEnabled: false,
       gateEnabled: false,
+      checkinEnabled: false,
+      keywordsEnabled: false,
+      moderationEnabled: false,
     };
   }
   const feature = parseBotFeatureConfig(bot.config, false);
@@ -101,6 +108,9 @@ function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
     gateCommandsRequired: feature.gateCommandsRequired === true,
     joinVerifyEnabled: feature.joinVerify.enabled,
     gateEnabled: feature.gate.enabled,
+    checkinEnabled: feature.checkin.enabled,
+    keywordsEnabled: feature.keywords.enabled,
+    moderationEnabled: feature.moderation.enabled,
   };
 }
 
@@ -227,6 +237,8 @@ export function FeatureConfigDialog({
       max_attempts: parseBotFeatureConfig(bot.config, false).joinVerify.override?.max_attempts,
     };
   }, [bot]);
+  /** v3.0.6 群管家套件参数默认值（uncontrolled input 的 defaultValue 来源） */
+  const groupOps = useMemo(() => parseBotFeatureConfig(bot?.config ?? "{}", false), [bot]);
 
   useEffect(() => {
     if (open) {
@@ -418,6 +430,9 @@ export function FeatureConfigDialog({
           <input type="hidden" name="welcome_text" value={welcomeText} />
           <input type="hidden" name="texts_json" value={JSON.stringify(botTexts)} />
           <input type="hidden" name="gate_enabled" value={feature.gateEnabled ? "1" : "0"} />
+          <input type="hidden" name="checkin_enabled" value={feature.checkinEnabled ? "1" : "0"} />
+          <input type="hidden" name="keywords_enabled" value={feature.keywordsEnabled ? "1" : "0"} />
+          <input type="hidden" name="moderation_enabled" value={feature.moderationEnabled ? "1" : "0"} />
 
           <div ref={editorScrollRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 sm:px-6 sm:py-4">
             <div className="mb-3 lg:hidden">
@@ -471,6 +486,7 @@ export function FeatureConfigDialog({
                     ["#texts-config", "默认文案"],
                     ["#join-verify-config", "加群验证"],
                     ["#gate-config", "门禁解锁"],
+                    ["#groupops-config", "群管家"],
                     ["#interface-config", "菜单与键盘"],
                     ["#groups-config", "真实群组"],
                   ].map(([href, label]) => (
@@ -623,6 +639,111 @@ export function FeatureConfigDialog({
                     }
                   />
                 </ConfigPanel>
+                </div>
+
+                {/* 🧰 群管家套件（v3.0.6）：签到积分 / 关键词自动回复 / 违规词防护（bots.config.checkin/keywords/moderation） */}
+                <div id="groupops-config" className="scroll-mt-16 space-y-3">
+                  <p className="text-sm font-semibold">🧰 群管家套件（按面板逐个开启）</p>
+                  <ConfigPanel
+                    title="📊 签到积分（/checkin /points /rank + 裸词「签到/积分/排行」）"
+                    description="开启后成员在群内每日签到得积分，连续签到叠加奖励分；/addpoints 管理员调分。指令需在「指令菜单」勾选注册。"
+                    checked={feature.checkinEnabled}
+                    onCheckedChange={(checked) => patch({ checkinEnabled: checked })}
+                  >
+                    <div className="grid gap-3 md:grid-cols-3">
+                      <div className="space-y-1">
+                        <label className="text-sm font-medium" htmlFor={`checkin-base-${suffix}`}>
+                          每日基础积分
+                        </label>
+                        <input
+                          id={`checkin-base-${suffix}`}
+                          name="checkin_base_points"
+                          type="number"
+                          min="1"
+                          defaultValue={groupOps.checkin.basePoints}
+                          className={designerInputClass()}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-sm font-medium" htmlFor={`checkin-streak-${suffix}`}>
+                          连续奖励（每天额外 +）
+                        </label>
+                        <input
+                          id={`checkin-streak-${suffix}`}
+                          name="checkin_streak_bonus"
+                          type="number"
+                          min="0"
+                          defaultValue={groupOps.checkin.streakBonus}
+                          className={designerInputClass()}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-sm font-medium" htmlFor={`checkin-max-${suffix}`}>
+                          连续奖励封顶
+                        </label>
+                        <input
+                          id={`checkin-max-${suffix}`}
+                          name="checkin_max_streak_bonus"
+                          type="number"
+                          min="0"
+                          defaultValue={groupOps.checkin.maxStreakBonus}
+                          className={designerInputClass()}
+                        />
+                      </div>
+                    </div>
+                  </ConfigPanel>
+                  <ConfigPanel
+                    title="💬 关键词自动回复（/addkw /delkw /listkw）"
+                    description="开启后群管理员可在群内维护「关键词 → 回复」规则（exact/contains/regex 三种匹配，本群规则优先于机器人全局规则）。"
+                    checked={feature.keywordsEnabled}
+                    onCheckedChange={(checked) => patch({ keywordsEnabled: checked })}
+                  >
+                    <p className="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
+                      规则全部在群内用指令维护（/addkw [exact|contains|regex] 关键词 | 回复文本），此处仅控制总开关；回复文本支持 {"{{name}}"}、{"{{id}}"}、{"{{chat}}"} 变量。
+                    </p>
+                  </ConfigPanel>
+                  <ConfigPanel
+                    title="🛡️ 违规词防护（/addbad /delbad /listbad）"
+                    description="开启后成员消息命中违规词库时按下方动作处置；平台管理员与 Telegram 群管理员豁免；缺「删除消息」权限时自动降级为仅警告。"
+                    checked={feature.moderationEnabled}
+                    onCheckedChange={(checked) => patch({ moderationEnabled: checked })}
+                  >
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center gap-4">
+                        <span className="text-sm font-medium">命中动作</span>
+                        {(
+                          [
+                            ["delete", "仅删除消息"],
+                            ["warn", "仅群内警告"],
+                            ["both", "删除 + 警告"],
+                          ] as const
+                        ).map(([value, label]) => (
+                          <label key={value} className="flex cursor-pointer items-center gap-1.5 text-sm">
+                            <input
+                              type="radio"
+                              name="moderation_action"
+                              value={value}
+                              defaultChecked={groupOps.moderation.action === value}
+                              className="h-4 w-4"
+                            />
+                            {label}
+                          </label>
+                        ))}
+                      </div>
+                      <label className="block">
+                        <span className="mb-1 block text-sm font-medium">警告文案（留空用默认）</span>
+                        <textarea
+                          name="moderation_warn_text"
+                          rows={2}
+                          maxLength={500}
+                          defaultValue={groupOps.moderation.warnText ?? ""}
+                          placeholder="⚠️ 请遵守群规，违规内容已移除。"
+                          className={`${designerInputClass()} min-h-12 resize-y`}
+                          aria-label="违规词警告文案"
+                        />
+                      </label>
+                    </div>
+                  </ConfigPanel>
                 </div>
 
                 {/* 🧩 功能开关 + 平铺配置模块 */}

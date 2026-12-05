@@ -63,54 +63,53 @@ export interface ApiLogInput {
 // 建表（幂等，进程内 memo；Node SQLite 与 D1 同一 DDL）
 // ---------------------------------------------------------------------------
 
-const globalForApiLog = globalThis as unknown as { tguardApiLogsTableReady?: Promise<void> };
+const globalForApiLog = globalThis as unknown as { tguardApiLogsTableReady?: boolean };
 
 export function ensureApiLogsTable(): Promise<void> {
-  if (!globalForApiLog.tguardApiLogsTableReady) {
-    globalForApiLog.tguardApiLogsTableReady = (async () => {
-      await executeRun(`CREATE TABLE IF NOT EXISTS "api_logs" (
-        "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-        "category" TEXT NOT NULL,
-        "bot_id" TEXT,
-        "bot_label" TEXT,
-        "method" TEXT NOT NULL DEFAULT '',
-        "ok" INTEGER NOT NULL DEFAULT 1,
-        "status_code" INTEGER,
-        "request_payload" TEXT,
-        "response_body" TEXT,
-        "error" TEXT,
-        "duration_ms" INTEGER,
-        "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-      )`);
-      const columns = await queryAll<{ name: string }>(`PRAGMA table_info("api_logs")`);
-      const existing = new Set(columns.map((column) => column.name));
-      const requiredColumns: [string, string][] = [
-        ["category", "TEXT NOT NULL DEFAULT ''"],
-        ["bot_id", "TEXT"],
-        ["bot_label", "TEXT"],
-        ["method", "TEXT NOT NULL DEFAULT ''"],
-        ["ok", "INTEGER NOT NULL DEFAULT 1"],
-        ["status_code", "INTEGER"],
-        ["request_payload", "TEXT"],
-        ["response_body", "TEXT"],
-        ["error", "TEXT"],
-        ["duration_ms", "INTEGER"],
-        ["created_time", "TEXT NOT NULL DEFAULT ''"],
-      ];
-      for (const [column, definition] of requiredColumns) {
-        if (!existing.has(column)) {
-          await executeRun(`ALTER TABLE "api_logs" ADD COLUMN "${column}" ${definition}`);
-        }
+  // 禁止跨请求缓存 Promise：Cloudflare workerd 会报
+  // "This promise was created by a request that has since ended..."（上一请求创建的
+  // Promise 下一请求 await 直接抛错）。改为缓存「完成标记」boolean —— DDL 全幂等，
+  // 成功置位后本 isolate 后续请求零开销跳过；失败不置位，下次调用重试。
+  if (globalForApiLog.tguardApiLogsTableReady) return Promise.resolve();
+  return (async () => {
+    await executeRun(`CREATE TABLE IF NOT EXISTS "api_logs" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "category" TEXT NOT NULL,
+      "bot_id" TEXT,
+      "bot_label" TEXT,
+      "method" TEXT NOT NULL DEFAULT '',
+      "ok" INTEGER NOT NULL DEFAULT 1,
+      "status_code" INTEGER,
+      "request_payload" TEXT,
+      "response_body" TEXT,
+      "error" TEXT,
+      "duration_ms" INTEGER,
+      "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    const columns = await queryAll<{ name: string }>(`PRAGMA table_info("api_logs")`);
+    const existing = new Set(columns.map((column) => column.name));
+    const requiredColumns: [string, string][] = [
+      ["category", "TEXT NOT NULL DEFAULT ''"],
+      ["bot_id", "TEXT"],
+      ["bot_label", "TEXT"],
+      ["method", "TEXT NOT NULL DEFAULT ''"],
+      ["ok", "INTEGER NOT NULL DEFAULT 1"],
+      ["status_code", "INTEGER"],
+      ["request_payload", "TEXT"],
+      ["response_body", "TEXT"],
+      ["error", "TEXT"],
+      ["duration_ms", "INTEGER"],
+      ["created_time", "TEXT NOT NULL DEFAULT ''"],
+    ];
+    for (const [column, definition] of requiredColumns) {
+      if (!existing.has(column)) {
+        await executeRun(`ALTER TABLE "api_logs" ADD COLUMN "${column}" ${definition}`);
       }
-      await executeRun(`CREATE INDEX IF NOT EXISTS "api_logs_created_idx" ON "api_logs" ("created_time")`);
-      await executeRun(`CREATE INDEX IF NOT EXISTS "api_logs_category_idx" ON "api_logs" ("category")`);
-    })().catch((error) => {
-      // 建表失败：重置 memo，下次调用重试（绝不永久吞错）
-      globalForApiLog.tguardApiLogsTableReady = undefined;
-      throw error;
-    });
-  }
-  return globalForApiLog.tguardApiLogsTableReady;
+    }
+    await executeRun(`CREATE INDEX IF NOT EXISTS "api_logs_created_idx" ON "api_logs" ("created_time")`);
+    await executeRun(`CREATE INDEX IF NOT EXISTS "api_logs_category_idx" ON "api_logs" ("category")`);
+    globalForApiLog.tguardApiLogsTableReady = true;
+  })();
 }
 
 /** TGAPI 日志可能包含 Telegram 登录码、会话 Cookie 和 API HASH；落库前统一脱敏。 */

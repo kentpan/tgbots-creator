@@ -79,3 +79,11 @@
 - 迁移文件：`prisma/sql-upgrade-v3.0.5.sql`（裸 `ALTER TABLE ADD COLUMN`，D1 侧由部署工作流 `d1-upgrade-filter.mjs` 幂等过滤，本地 SQLite 由 `ensureAppSchema` 列探测兜底），`schema.sql` 同步。
 - 行为变化：`consumeTgApiUnlock`（申请成功消费）与 `deleteTgApiUnlock`（管理员撤销）由物理 `DELETE` 改为标记 `deleted_time`；`getTgApiUnlock` 只命中 `deleted_time IS NULL` 的有效行；`saveTgApiUnlock` upsert 再次解锁时重置 `deleted_time=NULL` 重新激活同一行（bot+user 唯一索引不变）；管理端解锁台账面板新增「状态」列并展示历史行（已失效行不提供撤销按钮）。
 - 验证：本地 SQLite 旧结构副本执行迁移脚本，重复执行报 duplicate column（预期，工作流/ensureAppSchema 保证幂等）；`PRAGMA integrity_check` ok；消费/撤销/再解锁/查询过滤语义经 sqlite3 实测。
+
+## v3.0.6
+
+- Schema：新增群管家套件四表 `bot_points` / `bot_checkins` / `bot_keywords` / `bot_badwords` 及配套索引；`schema.sql` 同步；运行时 `ensureGroupOpsTables` 惰性幂等建表兜底。
+- 数据迁移：`bot_commands` 内置指令种子补缺 23 → 33 条（checkin/points/rank/addpoints/addkw/delkw/listkw/addbad/delbad/listbad），幂等 upsert（`ON CONFLICT(type,name) DO UPDATE`，仅新指令写入，已有 23 条零触碰）。
+- 缺口修复（2026-12-05）：种子原本只在 `scripts/db-init.ts`（本地 `npm run db:init` 手动执行），而部署链路对已有数据的表永不触碰、仓库不携带 db 文件 → 线上 `bot_commands` 停在 23 条，群管家指令从未上线。种子补进 `sql-upgrade-v3.0.6.sql` 后由工作流「Apply versioned SQL upgrade」步骤在下次部署幂等应用到线上 D1；本地 `prisma/bot-groups.db` 同步补种（33 条，重复执行验证不变）。
+- 配套修复：`ensureApiLogsTable` 跨请求 Promise 缓存改为完成标记 boolean（Cloudflare workerd 禁止 settle 上一请求创建的 Promise，线上 API 日志页报 "This promise was created by a request that has since ended"）；管理端「功能配置」弹窗新增群管家三面板开关与参数（签到积分/关键词自动回复/违规词防护，落 `bots.config.checkin/keywords/moderation`），此前 v3.0.6 运行时门禁无任何开启入口。
+- 验证：迁移文件本地库应用 + 重复执行幂等（33 条不变）；`scripts/smoke-groupops.ts` 25 项断言 ALL PASSED；ESLint / `tsc --noEmit` 0 错误。

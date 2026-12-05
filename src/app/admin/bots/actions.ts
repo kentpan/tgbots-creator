@@ -967,6 +967,42 @@ export async function saveBotFeatureConfigAction(formData: FormData): Promise<vo
     };
   }
 
+  // —— v3.0.6 群管家套件（bots.config.checkin / keywords / moderation）——
+  if (formData.has("checkin_enabled")) {
+    const previousCheckin =
+      next.checkin && typeof next.checkin === "object" ? (next.checkin as Record<string, unknown>) : {};
+    const toPointValue = (key: string, fallback: number, min: number): number => {
+      const parsed = Number(formData.get(key) ?? "");
+      return Number.isFinite(parsed) && parsed >= min ? Math.trunc(parsed) : fallback;
+    };
+    next.checkin = {
+      ...previousCheckin,
+      enabled: formData.get("checkin_enabled") === "1",
+      basePoints: toPointValue("checkin_base_points", 5, 1),
+      streakBonus: toPointValue("checkin_streak_bonus", 2, 0),
+      maxStreakBonus: toPointValue("checkin_max_streak_bonus", 10, 0),
+    };
+  }
+  if (formData.has("keywords_enabled")) {
+    const previousKeywords =
+      next.keywords && typeof next.keywords === "object" ? (next.keywords as Record<string, unknown>) : {};
+    next.keywords = { ...previousKeywords, enabled: formData.get("keywords_enabled") === "1" };
+  }
+  if (formData.has("moderation_enabled")) {
+    const previousModeration =
+      next.moderation && typeof next.moderation === "object"
+        ? (next.moderation as Record<string, unknown>)
+        : {};
+    const actionRaw = String(formData.get("moderation_action") ?? "both");
+    const warnText = String(formData.get("moderation_warn_text") ?? "").trim().slice(0, 500);
+    next.moderation = {
+      ...previousModeration,
+      enabled: formData.get("moderation_enabled") === "1",
+      action: actionRaw === "delete" || actionRaw === "warn" || actionRaw === "both" ? actionRaw : "both",
+      warnText: warnText || null,
+    };
+  }
+
   await updateBotRecord(BigInt(idRaw), {
     name,
     token: token || existing.token,
