@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ListTree } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, ListTree, X } from "lucide-react";
 import { EditorMobileSwitch } from "@/components/admin/editor-mobile-switch";
 import {
   Dialog,
@@ -51,6 +51,21 @@ import {
   parseBotFeatureConfig,
   type GateFeatureConfig,
 } from "@/services/bot-feature-config";
+import type { AdPreviewMessage } from "@/components/admin/tg-simulator";
+
+/** v4.0.3 广告配置选项（服务端页面传入；telegramHtml 与发布管道同源，含联盟头） */
+export interface AdCampaignOption {
+  id: string;
+  title: string;
+  contentType: "text" | "media";
+  telegramHtml: string;
+  media: { type: "photo" | "video"; url: string }[];
+  pin: boolean;
+  /** v4.0.4 内嵌按钮文字行列（仅 label 供仿真屏展示；URL 不下发前端） */
+  buttons?: { text: string }[][];
+  /** 佣金联盟开启时的联盟名（列表/预览标注用；未开启 = null） */
+  allianceName: string | null;
+}
 
 /**
  * 机器人管理「功能配置」弹窗（v2.3 重构：独立组件，不再与 TGAPI 弹窗共用 variant 分支）：
@@ -77,6 +92,10 @@ interface FeatureDraft {
   checkinEnabled: boolean;
   keywordsEnabled: boolean;
   moderationEnabled: boolean;
+  /** v4.0.3 广告配置面板开关 */
+  adBotEnabled: boolean;
+  /** v4.0.3 关联的广告 id 有序列表（数组顺序 = 发布顺序；兼容旧单值展开） */
+  adCampaignIds: string[];
 }
 
 function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
@@ -92,6 +111,8 @@ function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
       checkinEnabled: false,
       keywordsEnabled: false,
       moderationEnabled: false,
+      adBotEnabled: false,
+      adCampaignIds: [],
     };
   }
   const feature = parseBotFeatureConfig(bot.config, false);
@@ -111,6 +132,8 @@ function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
     checkinEnabled: feature.checkin.enabled,
     keywordsEnabled: feature.keywords.enabled,
     moderationEnabled: feature.moderation.enabled,
+    adBotEnabled: feature.adBot.enabled,
+    adCampaignIds: feature.adBot.campaignIds,
   };
 }
 
@@ -188,6 +211,7 @@ export function FeatureConfigDialog({
   bot,
   methods,
   library,
+  campaigns,
   trigger,
   triggerClassName,
 }: {
@@ -195,6 +219,8 @@ export function FeatureConfigDialog({
   methods: { id: number; name: string; enabled: boolean; type: string }[];
   /** 指令库（SSR 按当前机器人过滤后的可见指令：内置 + 全局/群组/本机器人自定义） */
   library: CommandLibraryItem[];
+  /** v4.0.2 广告配置列表（服务端预转换 Telegram HTML + 媒体 URL，供下拉与仿真预览） */
+  campaigns: AdCampaignOption[];
   trigger: React.ReactNode;
   triggerClassName?: string;
 }) {
@@ -242,7 +268,11 @@ export function FeatureConfigDialog({
 
   useEffect(() => {
     if (open) {
-      setFeature(readFeatureDraft(bot));
+      const draft = readFeatureDraft(bot);
+      // v4.0.3：清理已被删除广告的悬挂引用（保存时即落库为干净列表）
+      const known = new Set(campaigns.map((item) => item.id));
+      draft.adCampaignIds = draft.adCampaignIds.filter((id) => known.has(id));
+      setFeature(draft);
       setMenu(readMenuDraft(bot));
       setWelcomeText(readWelcomeText(bot));
       setBotTexts(readBotTexts(bot));
@@ -253,10 +283,32 @@ export function FeatureConfigDialog({
       setCommandPrivateReply(featureInteraction.privateReply);
       setCommandLockUser(featureInteraction.lockUser);
     }
-  }, [open, bot, keyboardConfig, profile]);
+  }, [open, bot, keyboardConfig, profile, campaigns]);
 
   const patch = (partial: Partial<FeatureDraft>): void =>
     setFeature((prev) => ({ ...prev, ...partial }));
+
+  // v4.0.3 广告配置多选 + 排序操作（开启面板后勾选广告，↑↓ 调整发布顺序）
+  const toggleAdCampaign = (id: string): void => {
+    setFeature((prev) => ({
+      ...prev,
+      adCampaignIds: prev.adCampaignIds.includes(id)
+        ? prev.adCampaignIds.filter((item) => item !== id)
+        : [...prev.adCampaignIds, id],
+    }));
+  };
+  const moveAdCampaign = (index: number, delta: -1 | 1): void => {
+    setFeature((prev) => {
+      const next = [...prev.adCampaignIds];
+      const target = index + delta;
+      if (target < 0 || target >= next.length) return prev;
+      [next[index], next[target]] = [next[target], next[index]];
+      return { ...prev, adCampaignIds: next };
+    });
+  };
+  const removeAdCampaign = (id: string): void => {
+    setFeature((prev) => ({ ...prev, adCampaignIds: prev.adCampaignIds.filter((item) => item !== id) }));
+  };
 
   // 子编辑器在 commit 后通过 effect 回传变更；宿主直接更新待保存载荷。
   const handleKbConfigChange = useCallback((config: CustomKeyboardConfig): void => {
@@ -284,6 +336,27 @@ export function FeatureConfigDialog({
     () => ({ content: menu.content, root: menu.root }),
     [menu],
   );
+  // v4.0.3 广告配置仿真预览：开启并选择广告后，右侧仿真屏按发布样式依次渲染
+  // 每条所选广告的消息（telegramHtml / 媒体 URL 由服务端页面预转换 —— 含联盟头，
+  // 与真实发布完全同一管道；顺序 = 广告配置面板的排序）
+  const adPreviewList = useMemo<AdPreviewMessage[]>(() => {
+    if (!feature.adBotEnabled) return [];
+    const list: AdPreviewMessage[] = [];
+    for (const id of feature.adCampaignIds) {
+      const campaign = campaigns.find((item) => item.id === id);
+      if (!campaign) continue;
+      list.push({
+        title: campaign.title,
+        telegramHtml: campaign.telegramHtml,
+        media: campaign.media,
+        pin: campaign.pin,
+        buttons: campaign.buttons,
+      });
+    }
+    return list;
+  }, [feature.adBotEnabled, feature.adCampaignIds, campaigns]);
+  const adPreview = adPreviewList.length > 0 ? adPreviewList : null;
+
   // 仿真屏键盘按钮点击响应（replyKeyboard 面板）：按按钮配置给出真实语义预览
   const handleSimReplyClick = (button: CustomKeyboardButton): void => {
     if (button.kind === "web_app" && button.url) {
@@ -433,6 +506,8 @@ export function FeatureConfigDialog({
           <input type="hidden" name="checkin_enabled" value={feature.checkinEnabled ? "1" : "0"} />
           <input type="hidden" name="keywords_enabled" value={feature.keywordsEnabled ? "1" : "0"} />
           <input type="hidden" name="moderation_enabled" value={feature.moderationEnabled ? "1" : "0"} />
+          <input type="hidden" name="ad_bot_enabled" value={feature.adBotEnabled ? "1" : "0"} />
+          <input type="hidden" name="ad_campaign_ids" value={JSON.stringify(feature.adCampaignIds)} />
 
           <div ref={editorScrollRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 sm:px-6 sm:py-4">
             <div className="mb-3 lg:hidden">
@@ -760,6 +835,130 @@ export function FeatureConfigDialog({
                   </ConfigPanel>
                 </div>
 
+                {/* 📣 广告配置（v4.0.3）：机器人功能配置只负责机器人本身 —— 开启后选择
+                    多条广告并排序，该机器人成为广告机器人，把所选广告按顺序发布到
+                    其登记的全部群组/频道；多个广告机器人可关联同一条广告 */}
+                <div id="adbot-config" className="scroll-mt-16 space-y-3">
+                  <p className="text-sm font-semibold">📣 广告配置</p>
+                  <ConfigPanel
+                    title="📣 广告配置（把所选的多条广告按顺序发布到本机器人登记的群组/频道）"
+                    description="开启后本机器人成为广告机器人：手动或按各广告自己的定时计划，把下方勾选的广告（按发布顺序）发布到本机器人登记（机器人管理员）的全部群组/频道；多个广告机器人可关联同一条广告。"
+                    checked={feature.adBotEnabled}
+                    onCheckedChange={(checked) => patch({ adBotEnabled: checked })}
+                  >
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <span className="text-sm font-medium">
+                          选择广告（{campaigns.length} 条可选，可多选）
+                        </span>
+                        {campaigns.length === 0 ? (
+                          <p className="text-xs text-amber-600">
+                            还没有广告：请先到「机器人 → 广告配置」页新建广告配置。
+                          </p>
+                        ) : (
+                          <div className="max-h-44 space-y-0.5 overflow-y-auto rounded-md border p-1.5">
+                            {campaigns.map((campaign) => {
+                              const checked = feature.adCampaignIds.includes(campaign.id);
+                              return (
+                                <label
+                                  key={campaign.id}
+                                  className={`flex cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted/50 ${
+                                    checked ? "bg-primary/5" : ""
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={!feature.adBotEnabled}
+                                    onChange={() => toggleAdCampaign(campaign.id)}
+                                    className="mt-0.5 h-4 w-4"
+                                  />
+                                  <span className="min-w-0">
+                                    <span className="block truncate font-medium">{campaign.title}</span>
+                                    <span className="block text-[11px] text-muted-foreground">
+                                      {campaign.contentType === "media" ? "媒体+说明文案" : "纯文字"}
+                                      {campaign.pin ? " · 置顶" : ""}
+                                      {campaign.allianceName ? ` · 🤝 ${campaign.allianceName}` : ""}
+                                    </span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {feature.adCampaignIds.length > 0 ? (
+                        <div className="space-y-1">
+                          <span className="text-sm font-medium">
+                            发布顺序（{feature.adCampaignIds.length} 条；↑↓ 调整，同时到期的定时广告按此顺序发布）
+                          </span>
+                          <ol className="space-y-1">
+                            {feature.adCampaignIds.map((id, index) => {
+                              const campaign = campaigns.find((item) => item.id === id);
+                              if (!campaign) return null;
+                              return (
+                                <li
+                                  key={id}
+                                  className="flex items-center gap-2 rounded-md border bg-muted/30 px-2 py-1.5 text-sm"
+                                >
+                                  <span className="w-5 shrink-0 text-center text-xs text-muted-foreground">
+                                    {index + 1}
+                                  </span>
+                                  <span className="min-w-0 flex-1 truncate">{campaign.title}</span>
+                                  <button
+                                    type="button"
+                                    aria-label="上移"
+                                    disabled={index === 0}
+                                    onClick={() => moveAdCampaign(index, -1)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded border hover:bg-accent disabled:opacity-40"
+                                  >
+                                    <ArrowUp className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="下移"
+                                    disabled={index === feature.adCampaignIds.length - 1}
+                                    onClick={() => moveAdCampaign(index, 1)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded border hover:bg-accent disabled:opacity-40"
+                                  >
+                                    <ArrowDown className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="移除"
+                                    onClick={() => removeAdCampaign(id)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded border text-red-600 hover:bg-red-50"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        </div>
+                      ) : feature.adBotEnabled ? (
+                        <p className="text-xs text-muted-foreground">
+                          开关已开启但还未选择广告：勾选上方广告后，本机器人开始按顺序发布所选广告。
+                        </p>
+                      ) : null}
+
+                      <div className="space-y-1 text-xs text-muted-foreground">
+                        <p>
+                          广告内容/置顶/发布时段与价格/佣金联盟都在「广告配置」页维护；
+                          机器人管理的功能配置只负责机器人本身的功能，此处仅选择关联哪些广告及其发布顺序。
+                        </p>
+                        <a
+                          href="/admin/ads"
+                          className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                        >
+                          去广告配置管理 →
+                        </a>
+                      </div>
+                    </div>
+                  </ConfigPanel>
+                </div>
+
                 {/* 🧩 功能开关 + 平铺配置模块 */}
                 <div id="interface-config" className="scroll-mt-16 space-y-3 rounded-xl border bg-card p-4">
                   <div>
@@ -950,6 +1149,7 @@ export function FeatureConfigDialog({
                     replyKeyboard={keyboardOn ? currentKb : undefined}
                     onReplyButtonClick={handleSimReplyClick}
                     commands={feature.commandsEnabled ? configuredCommands : undefined}
+                    adPreview={adPreview}
                   />
                   <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
                     仿真屏为配置实时预览：

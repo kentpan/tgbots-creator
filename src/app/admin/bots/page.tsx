@@ -1,9 +1,13 @@
 import {
+  listAdAlliances,
+  listAdCampaigns,
   listBots,
   listBotCommands,
   listGroupSettings,
   listVerificationMethods,
 } from "@/database/operations";
+import { adMediaUrl, buildAdTelegramHtml } from "@/services/ad-campaigns";
+import type { AdCampaignOption } from "./feature-config-dialog";
 import { formatBeijingDateTimeMinute } from "@/utils/datetime";
 import { getStorage } from "@/database/bindings";
 import { countMenuStats, parseBotMenuConfig } from "@/services/menu-config";
@@ -62,13 +66,45 @@ export default async function BotsPage({
 }) {
   await requirePermission("bots:view");
   const params = await searchParams;
-  const [allBots, groups, builtinCommands, customCommands, verificationMethods] = await Promise.all([
-    listBots(),
-    listGroupSettings(),
-    listBotCommands({ type: "builtin", enabledOnly: true }),
-    listBotCommands({ type: "custom", enabledOnly: true }),
-    listVerificationMethods(),
-  ]);
+  const [allBots, groups, builtinCommands, customCommands, verificationMethods, adCampaigns, adAlliances] =
+    await Promise.all([
+      listBots(),
+      listGroupSettings(),
+      listBotCommands({ type: "builtin", enabledOnly: true }),
+      listBotCommands({ type: "custom", enabledOnly: true }),
+      listVerificationMethods(),
+      listAdCampaigns(),
+      listAdAlliances(),
+    ]);
+  // v4.0.3 广告配置多选 + 仿真预览数据：Telegram HTML 与媒体 URL 在服务端预转换
+  //（含佣金联盟头，与真实发布同一管道，保证预览与发布样式完全一致）
+  const allianceById = new Map(adAlliances.map((alliance) => [String(alliance.id), alliance]));
+  const adCampaignOptions: AdCampaignOption[] = adCampaigns.map((campaign) => {
+    const alliance =
+      campaign.allianceEnabled && campaign.allianceId !== null
+        ? allianceById.get(String(campaign.allianceId)) ?? null
+        : null;
+    return {
+      id: String(campaign.id),
+      title: campaign.title,
+      contentType: campaign.contentType,
+      telegramHtml: buildAdTelegramHtml(
+        campaign,
+        alliance ? { name: alliance.name, description: alliance.description } : null,
+      ),
+      media:
+        campaign.contentType === "media"
+          ? campaign.media.map((item) => ({
+              type: item.type,
+              url: adMediaUrl(item.key),
+            }))
+          : [],
+      pin: campaign.pin,
+      // v4.0.4 内嵌按钮（仅按钮文字下发给前端仿真屏；URL 在发布时经点击追踪改写）
+      buttons: campaign.buttons.map((row) => row.map((button) => ({ text: button.text }))),
+      allianceName: alliance ? alliance.name : null,
+    };
+  });
   // TGAPI申请机器人不在机器人管理列表重复显示（TGAPI机器人由 /admin/tgapi 页管理）
   const bots = allBots.filter((bot) => !parseTgApiBotConfig(bot.config).enabled);
   const commandLibrary = [...builtinCommands.rows, ...customCommands.rows].map((row) => ({
@@ -238,6 +274,7 @@ export default async function BotsPage({
                               config: bot.config,
                               menuConfig: bot.menuConfig,
                             }}
+                            campaigns={adCampaignOptions}
                             methods={verificationMethods.map((method) => ({
                               id: Number(method.id),
                               name: method.name,

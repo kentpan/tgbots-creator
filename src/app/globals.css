@@ -326,3 +326,131 @@ select {
 .dark select {
   background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
+
+/* ------------------------------------------------------------------ */
+/* .tg-html：Telegram 消息 HTML 统一渲染（v4.0.2 广告预览/内容管道）。   */
+/* 输入为 services/rich-html.ts 产出的 Telegram HTML 子集，样式对齐     */
+/* Telegram 客户端的富文本观感（加粗/斜体/下划线/删除线/链接/代码/引用）。*/
+/* ------------------------------------------------------------------ */
+.tg-html b,
+.tg-html strong {
+  font-weight: 700;
+}
+.tg-html i,
+.tg-html em {
+  font-style: italic;
+}
+.tg-html u,
+.tg-html ins {
+  text-decoration: underline;
+}
+.tg-html s,
+.tg-html strike,
+.tg-html del {
+  text-decoration: line-through;
+}
+.tg-html a {
+  color: #2481cc;
+  text-decoration: none;
+  word-break: break-all;
+}
+.tg-html a:hover {
+  text-decoration: underline;
+}
+.tg-html code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: rgba(0, 0, 0, 0.06);
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-size: 0.9em;
+}
+.tg-html pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: rgba(0, 0, 0, 0.06);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin: 4px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.9em;
+}
+.tg-html pre code {
+  background: transparent;
+  padding: 0;
+}
+.tg-html blockquote {
+  margin: 4px 0;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid #2481cc;
+  white-space: pre-wrap;
+}
+.tg-html img {
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+/* ------------------------------------------------------------------ */
+/* .rich-editor .link-card：v4.0.4 链接卡片（编辑器「插入链接」弹窗      */
+/* 群组/频道/BOT tab 卡片样式插入的 void 块级元素，mfzl 同款视觉）。      */
+/* 发布到 Telegram 时由 rich-html 管道降级为「类型 emoji + 标题 / 说明 / */
+/* action」蓝色链接三行（见 services/rich-html.ts renderLinkCard）。      */
+/* ------------------------------------------------------------------ */
+.rich-editor .link-card {
+  margin: 8px 0;
+}
+.rich-editor .link-card-inner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #f5f7fa, #eef2f8);
+  border: 1px solid #d7dce4;
+  text-decoration: none;
+}
+.rich-editor a.link-card-inner:hover {
+  border-color: #94a3b8;
+}
+.rich-editor .link-card .lc-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: #3b82f6;
+  color: #fff;
+  font-size: 20px;
+  flex-shrink: 0;
+}
+.rich-editor .link-card .lc-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rich-editor .link-card .lc-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: #1f2937;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rich-editor .link-card .lc-meta {
+  font-size: 12px;
+  color: #6b7280;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rich-editor .link-card .lc-btn {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff;
+  background: #3b82f6;
+  border-radius: 999px;
+  padding: 6px 14px;
+}

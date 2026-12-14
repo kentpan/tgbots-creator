@@ -1003,6 +1003,37 @@ export async function saveBotFeatureConfigAction(formData: FormData): Promise<vo
     };
   }
 
+  // —— v4.0.3 广告配置面板（bots.config.adBot）：开启并选择多条广告（有序，可
+  //    重复被多个机器人选择），该机器人成为广告机器人，把所选广告按顺序发布
+  //    到其登记的群组/频道 ——
+  if (formData.has("ad_bot_enabled")) {
+    const idsRaw = String(formData.get("ad_campaign_ids") ?? "").trim();
+    let campaignIds: string[] = [];
+    if (idsRaw) {
+      try {
+        const parsed = JSON.parse(idsRaw) as unknown;
+        if (Array.isArray(parsed)) {
+          const seen = new Set<string>();
+          for (const item of parsed) {
+            const id = typeof item === "string" && /^\d+$/.test(item) ? item : null;
+            if (id && !seen.has(id)) {
+              seen.add(id);
+              campaignIds.push(id);
+            }
+          }
+        }
+      } catch {
+        // 隐藏域由组件序列化产出；坏 JSON 视为未选择（保存动作保持可继续）
+        console.error("[bot-feature-config] ad_campaign_ids JSON 解析失败：", idsRaw);
+        campaignIds = [];
+      }
+    }
+    next.adBot = {
+      enabled: formData.get("ad_bot_enabled") === "1",
+      campaignIds,
+    };
+  }
+
   await updateBotRecord(BigInt(idRaw), {
     name,
     token: token || existing.token,
@@ -1017,7 +1048,7 @@ export async function saveBotFeatureConfigAction(formData: FormData): Promise<vo
   await logOperation(admin, {
     action: "保存机器人功能配置",
     target: name,
-    detail: `面板：内嵌按钮=${formData.get("menu_enabled") ?? "?"} 指令=${formData.get("commands_enabled") ?? "?"} 键盘=${formData.get("keyboard_enabled") ?? "?"}；加群验证=${formData.get("join_verify_enabled") ?? "?"}；门禁=${formData.get("gate_enabled") ?? "?"}`,
+    detail: `面板：内嵌按钮=${formData.get("menu_enabled") ?? "?"} 指令=${formData.get("commands_enabled") ?? "?"} 键盘=${formData.get("keyboard_enabled") ?? "?"}；加群验证=${formData.get("join_verify_enabled") ?? "?"}；门禁=${formData.get("gate_enabled") ?? "?"}；广告配置=${formData.get("ad_bot_enabled") ?? "?"}`,
     headers: await headers(),
   });
   revalidatePath("/admin/bots");

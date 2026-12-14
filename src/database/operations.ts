@@ -3608,3 +3608,855 @@ export async function deleteBadword(botId: bigint, id: bigint, chatId?: bigint):
   const result = await executeRun(sql, params);
   return result.changes > 0;
 }
+
+// ---------------------------------------------------------------------------
+// v4.0.2 广告配置：广告本身的数据（标题/内容/媒体/置顶/调度），发布账号与目标
+// 会话由机器人功能配置（bots.config.adBot）与机器人登记群组（group_bot_admins）
+// 提供 —— 广告配置不承载任何机器人相关数据。
+// ---------------------------------------------------------------------------
+
+export type AdContentType = "text" | "media";
+export type AdScheduleMode = "manual" | "once" | "interval";
+
+/** 广告媒体项（v4.0.2）：文件存 StorageDriver（key），发布时由广告机器人经 Bot API
+ * multipart 直传 Telegram 服务器（InputFile），与在 APP 中发布图文/视频一致 */
+export interface AdMediaItem {
+  type: "photo" | "video";
+  /** StorageDriver 键（ad-media/ 前缀） */
+  key: string;
+  /** 原始文件名（Telegram 上传展示名） */
+  name: string;
+  /** 字节数 */
+  size: number;
+}
+
+export interface AdButtonItem {
+  /** 按钮文字（Telegram 内嵌按钮 label） */
+  text: string;
+  /** 按钮 URL（http(s) 或 tg://；发布时经点击追踪改写后携带） */
+  url: string;
+}
+
+export interface AdCampaignRow {
+  id: bigint;
+  title: string;
+  contentType: AdContentType;
+  contentHtml: string;
+  media: AdMediaItem[];
+  /** 置顶广告开关：开启 = 发布后置顶，关闭 = 普通消息 */
+  pin: boolean;
+  /** v4.0.4 内嵌按钮（InlineKeyboard 行列；空 = 无按钮）。相册消息（≥2 件媒体）
+   * 由 Telegram Bot API 限制不携带按钮，保存侧已校验拦截。 */
+  buttons: AdButtonItem[][];
+  scheduleMode: AdScheduleMode;
+  scheduledAt: Date | null;
+  intervalMinutes: number | null;
+  nextRunAt: Date | null;
+  enabled: boolean;
+  lastRunAt: Date | null;
+  lastError: string | null;
+  /** v4.0.3 发布时段（北京时间，任一可空 = 不限）；调度与手动发布仅在该窗口内执行 */
+  startAt: Date | null;
+  endAt: Date | null;
+  /** v4.0.3 发布价格（元；null = 未配置） */
+  price: number | null;
+  /** v4.0.3 佣金联盟开关：开启 = 联盟广告（发布带联盟头），关闭 = 普通广告 */
+  allianceEnabled: boolean;
+  /** v4.0.3 关联佣金联盟 id（ad_alliances.id；null = 未选择） */
+  allianceId: bigint | null;
+  createdTime: Date;
+  updatedTime: Date;
+}
+
+export interface AdPublishLogRow {
+  id: bigint;
+  campaignId: bigint;
+  chatId: string;
+  chatTitle: string | null;
+  messageId: number | null;
+  pinned: boolean;
+  unpinnedAt: Date | null;
+  status: string;
+  errorText: string | null;
+  publishedAt: Date;
+}
+
+export interface AdCampaignInput {
+  title: string;
+  contentType: AdContentType;
+  contentHtml: string;
+  media: AdMediaItem[];
+  pin: boolean;
+  buttons: AdButtonItem[][];
+  scheduleMode: AdScheduleMode;
+  scheduledAt: Date | null;
+  intervalMinutes: number | null;
+  nextRunAt: Date | null;
+  enabled: boolean;
+  startAt: Date | null;
+  endAt: Date | null;
+  price: number | null;
+  allianceEnabled: boolean;
+  allianceId: bigint | null;
+}
+
+export type AdAllianceCommissionType = "rate" | "fixed";
+
+/** v4.0.3 佣金联盟（ad_alliances 行）：名称/图标/介绍/佣金（比例或固定）/结算说明 */
+export interface AdAllianceRow {
+  id: bigint;
+  name: string;
+  /** 图标存储键（StorageDriver，空串 = 无图标；管理端经 /api/media/<key> 访问） */
+  iconKey: string;
+  description: string;
+  commissionType: AdAllianceCommissionType;
+  /** rate = 佣金比例（百分比，0-100）；fixed = 固定佣金（元，≥ 0） */
+  commissionValue: number;
+  /** 结算方式 / 结算时长说明（管理端展示，不进入发布消息） */
+  settlementInfo: string;
+  createdTime: Date;
+  updatedTime: Date;
+}
+
+export interface AdAllianceInput {
+  name: string;
+  iconKey: string;
+  description: string;
+  commissionType: AdAllianceCommissionType;
+  commissionValue: number;
+  settlementInfo: string;
+}
+
+/** v4.0.3 外部 API Key（api_keys 行）；完整 Key 仅创建时返回一次，库内只存 SHA-256 哈希 */
+export interface ApiKeyRow {
+  id: bigint;
+  name: string;
+  /** SHA-256 十六进制哈希 */
+  keyHash: string;
+  /** 展示用前缀（如 tgak-8f3a2b） */
+  keyPrefix: string;
+  /** 展示用后 4 位 */
+  keySuffix: string;
+  enabled: boolean;
+  lastUsedAt: Date | null;
+  createdTime: Date;
+  updatedTime: Date;
+}
+
+const AD_CAMPAIGNS_COLUMNS =
+  "id, title, content_type, content_html, media_json, pin, buttons_json, schedule_mode, scheduled_at, " +
+  "interval_minutes, next_run_at, enabled, last_run_at, last_error, " +
+  "start_at, end_at, price, alliance_enabled, alliance_id, created_time, updated_time";
+
+let adTablesReady: Promise<void> | null = null;
+
+/** v4.0.4 ad_campaigns 目标结构（与 prisma/schema.sql、sql-upgrade-v4.0.4.sql 一致） */
+const AD_CAMPAIGNS_DDL = `CREATE TABLE IF NOT EXISTS "ad_campaigns" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "title" TEXT NOT NULL,
+  "content_type" TEXT NOT NULL DEFAULT 'text',
+  "content_html" TEXT NOT NULL DEFAULT '',
+  "media_json" TEXT NOT NULL DEFAULT '[]',
+  "pin" INTEGER NOT NULL DEFAULT 0,
+  "buttons_json" TEXT NOT NULL DEFAULT '[]',
+  "schedule_mode" TEXT NOT NULL DEFAULT 'manual',
+  "scheduled_at" TEXT,
+  "interval_minutes" INTEGER,
+  "next_run_at" TEXT,
+  "enabled" INTEGER NOT NULL DEFAULT 1,
+  "last_run_at" TEXT,
+  "last_error" TEXT,
+  "start_at" TEXT,
+  "end_at" TEXT,
+  "price" REAL,
+  "alliance_enabled" INTEGER NOT NULL DEFAULT 0,
+  "alliance_id" INTEGER,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`;
+
+/** ad_campaigns 运行时列探测补齐（v4.0.3 新增 5 列 + v4.0.4 buttons_json；SQLite 无 ADD COLUMN IF NOT EXISTS） */
+const AD_CAMPAIGNS_UPGRADE_COLUMNS: { column: string; ddl: string }[] = [
+  { column: "start_at", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "start_at" TEXT` },
+  { column: "end_at", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "end_at" TEXT` },
+  { column: "price", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "price" REAL` },
+  { column: "alliance_enabled", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "alliance_enabled" INTEGER NOT NULL DEFAULT 0` },
+  { column: "alliance_id", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "alliance_id" INTEGER` },
+  { column: "buttons_json", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "buttons_json" TEXT NOT NULL DEFAULT '[]'` },
+];
+
+/**
+ * 广告表幂等就绪（node:sqlite 与 D1 双端）：
+ * 1) 表不存在 → 按新结构建表；2) 旧结构（v4.0.0/v4.0.1 的 bot_id/buttons/targets
+ * 列布局，缺 content_html）→ 数据保留重建：建影子表 → 按新列映射拷贝 → 换名，
+ * 旧 URL 媒体无法迁移为上传件（media_json 置空，正文保留为说明文案）。
+ * 3) 新结构 → 直接返回。每 isolate 仅执行一次（成功后缓存 Promise）。
+ */
+export function ensureAdTables(): Promise<void> {
+  if (!adTablesReady) {
+    adTablesReady = (async () => {
+      await executeRun(AD_CAMPAIGNS_DDL);
+      await executeRun(
+        `CREATE INDEX IF NOT EXISTS "idx_ad_campaigns_due" ON "ad_campaigns"("enabled", "next_run_at")`,
+      );
+      await executeRun(
+        `CREATE TABLE IF NOT EXISTS "ad_publish_logs" (
+          "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+          "campaign_id" INTEGER NOT NULL,
+          "chat_id" TEXT NOT NULL,
+          "chat_title" TEXT,
+          "message_id" INTEGER,
+          "pinned" BOOLEAN NOT NULL DEFAULT 0,
+          "unpinned_at" DATETIME,
+          "status" TEXT NOT NULL,
+          "error_text" TEXT,
+          "published_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )`,
+      );
+      await executeRun(
+        `CREATE INDEX IF NOT EXISTS "idx_ad_publish_logs_campaign" ON "ad_publish_logs"("campaign_id", "published_at" DESC)`,
+      );
+      // v4.0.3 佣金联盟（广告配置页维护，广告开启联盟开关后引用）
+      await executeRun(
+        `CREATE TABLE IF NOT EXISTS "ad_alliances" (
+          "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+          "name" TEXT NOT NULL,
+          "icon_key" TEXT NOT NULL DEFAULT '',
+          "description" TEXT NOT NULL DEFAULT '',
+          "commission_type" TEXT NOT NULL DEFAULT 'rate',
+          "commission_value" REAL NOT NULL DEFAULT 0,
+          "settlement_info" TEXT NOT NULL DEFAULT '',
+          "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )`,
+      );
+      // v4.0.3 广告点击统计：发布时正文/文案 http(s) 链接改写为本系统跳转令牌，
+      // 点击时先落库再 302 到原地址（不采集任何用户 PII，仅记录广告与目标 URL）
+      await executeRun(
+        `CREATE TABLE IF NOT EXISTS "ad_click_logs" (
+          "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+          "campaign_id" INTEGER NOT NULL,
+          "url" TEXT NOT NULL,
+          "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )`,
+      );
+      await executeRun(
+        `CREATE INDEX IF NOT EXISTS "idx_ad_click_logs_campaign" ON "ad_click_logs"("campaign_id", "created_time" DESC)`,
+      );
+      // v4.0.3 外部发布 API Key（完整 Key 仅创建时返回一次，库内只存 SHA-256 哈希）
+      await executeRun(
+        `CREATE TABLE IF NOT EXISTS "api_keys" (
+          "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+          "name" TEXT NOT NULL,
+          "key_hash" TEXT NOT NULL,
+          "key_prefix" TEXT NOT NULL,
+          "key_suffix" TEXT NOT NULL,
+          "enabled" INTEGER NOT NULL DEFAULT 1,
+          "last_used_at" TEXT,
+          "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )`,
+      );
+      await executeRun(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "idx_api_keys_hash" ON "api_keys"("key_hash")`,
+      );
+      // v4.0.3 列探测：v4.0.2 结构（有 content_html 但无 start_at 等）→ 裸 ALTER 补齐
+      //（SQLite 无 ADD COLUMN IF NOT EXISTS；探测后仅补缺失列，重复执行零写入）
+      const columns = await queryAll<{ name: unknown }>(`PRAGMA table_info(ad_campaigns)`);
+      const names = columns.map((column) => String(column.name));
+      for (const extra of AD_CAMPAIGNS_UPGRADE_COLUMNS) {
+        if (!names.includes(extra.column)) await executeRun(extra.ddl);
+      }
+      // 旧结构重建探测：v4.0.0/4.0.1 的表带 bot_id / content_text，缺 content_html
+      if (!names.includes("content_html")) {
+        console.log("[ad] 检测到旧结构 ad_campaigns（v4.0.0/4.0.1），执行数据保留重建…");
+        await executeRun(`DROP TABLE IF EXISTS "ad_campaigns_v402"`);
+        await executeRun(AD_CAMPAIGNS_DDL.replace("ad_campaigns", "ad_campaigns_v402"));
+        await executeRun(
+          `INSERT INTO ad_campaigns_v402
+             (id, title, content_type, content_html, media_json, pin, schedule_mode,
+              scheduled_at, interval_minutes, next_run_at, enabled, last_run_at, last_error,
+              created_time, updated_time)
+           SELECT id, title,
+             CASE WHEN content_type = 'text' THEN 'text' ELSE 'media' END,
+             COALESCE(content_text, ''),
+             '[]',
+             CASE WHEN publish_mode = 'pin' THEN 1 ELSE 0 END,
+             schedule_mode, scheduled_at, interval_minutes, next_run_at,
+             enabled, last_run_at, last_error, created_time, updated_time
+           FROM ad_campaigns`,
+        );
+        await executeRun(`DROP TABLE "ad_campaigns"`);
+        await executeRun(`ALTER TABLE "ad_campaigns_v402" RENAME TO "ad_campaigns"`);
+        await executeRun(
+          `CREATE INDEX IF NOT EXISTS "idx_ad_campaigns_due" ON "ad_campaigns"("enabled", "next_run_at")`,
+        );
+      }
+    })().catch((error: unknown) => {
+      adTablesReady = null;
+      throw error;
+    });
+  }
+  return adTablesReady;
+}
+
+function parseAdMedia(raw: unknown, campaignId: bigint): AdMediaItem[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) throw new Error("media_json 不是数组");
+    return parsed.map((item) => {
+      const media = item as { type?: unknown; key?: unknown; name?: unknown; size?: unknown };
+      return {
+        type: media.type === "video" ? "video" : "photo",
+        key: String(media.key ?? ""),
+        name: String(media.name ?? ""),
+        size: Number(media.size ?? 0),
+      };
+    });
+  } catch (error) {
+    console.error(`[ad] 广告 #${String(campaignId)} media_json 解析失败：`, error);
+    return [];
+  }
+}
+
+/** v4.0.4 内嵌按钮 JSON（行列结构 [[{text,url},…],…]）→ 结构化；坏数据按空处理并记录 */
+function parseAdButtons(raw: unknown, campaignId: bigint): AdButtonItem[][] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) throw new Error("buttons_json 不是数组");
+    return parsed.map((row) => {
+      if (!Array.isArray(row)) throw new Error("按钮行不是数组");
+      return (row as { text?: unknown; url?: unknown }[]).map((button) => ({
+        text: String(button?.text ?? ""),
+        url: String(button?.url ?? ""),
+      }));
+    });
+  } catch (error) {
+    console.error(`[ad] 广告 #${String(campaignId)} buttons_json 解析失败：`, error);
+    return [];
+  }
+}
+
+function mapAdCampaign(row: Record<string, unknown>): AdCampaignRow {
+  const id = toBigInt(row.id);
+  const contentTypeRaw = String(row.content_type ?? "text");
+  const scheduleModeRaw = String(row.schedule_mode ?? "manual");
+  return {
+    id,
+    title: (row.title as string) ?? "",
+    contentType: contentTypeRaw === "media" ? "media" : "text",
+    contentHtml: (row.content_html as string) ?? "",
+    media: parseAdMedia(row.media_json, id),
+    pin: toBoolean(row.pin),
+    buttons: parseAdButtons(row.buttons_json, id),
+    scheduleMode:
+      scheduleModeRaw === "once" || scheduleModeRaw === "interval" ? scheduleModeRaw : "manual",
+    scheduledAt: toDateOrNull(row.scheduled_at),
+    intervalMinutes:
+      row.interval_minutes === null || row.interval_minutes === undefined
+        ? null
+        : Number(row.interval_minutes),
+    nextRunAt: toDateOrNull(row.next_run_at),
+    enabled: toBoolean(row.enabled),
+    lastRunAt: toDateOrNull(row.last_run_at),
+    lastError: (row.last_error as string | null) ?? null,
+    startAt: toDateOrNull(row.start_at),
+    endAt: toDateOrNull(row.end_at),
+    price:
+      row.price === null || row.price === undefined || row.price === ""
+        ? null
+        : Number(row.price),
+    allianceEnabled: toBoolean(row.alliance_enabled),
+    allianceId: row.alliance_id === null || row.alliance_id === undefined ? null : toBigInt(row.alliance_id),
+    createdTime: toDate(row.created_time),
+    updatedTime: toDate(row.updated_time),
+  };
+}
+
+function mapAdPublishLog(row: Record<string, unknown>): AdPublishLogRow {
+  return {
+    id: toBigInt(row.id),
+    campaignId: toBigInt(row.campaign_id),
+    chatId: String(row.chat_id ?? ""),
+    chatTitle: (row.chat_title as string | null) ?? null,
+    messageId:
+      row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
+    pinned: toBoolean(row.pinned),
+    unpinnedAt: toDateOrNull(row.unpinned_at),
+    status: String(row.status ?? ""),
+    errorText: (row.error_text as string | null) ?? null,
+    publishedAt: toDate(row.published_at),
+  };
+}
+
+export async function listAdCampaigns(): Promise<AdCampaignRow[]> {
+  await ensureAdTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT ${AD_CAMPAIGNS_COLUMNS} FROM ad_campaigns ORDER BY id DESC`,
+  );
+  return rows.map(mapAdCampaign);
+}
+
+export async function listDueAdCampaigns(nowIso: string): Promise<AdCampaignRow[]> {
+  await ensureAdTables();
+  // v4.0.3 发布时段窗口：start_at/end_at 任一可空 = 不限；
+  // 窗口内才到期（窗口外静默跳过，interval 任务保留 next_run_at 不受污染）
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT ${AD_CAMPAIGNS_COLUMNS} FROM ad_campaigns
+     WHERE enabled = 1 AND schedule_mode IN ('once', 'interval')
+       AND next_run_at IS NOT NULL AND next_run_at <= ?
+       AND (start_at IS NULL OR start_at <= ?)
+       AND (end_at IS NULL OR end_at >= ?)
+     ORDER BY next_run_at ASC LIMIT 20`,
+    [nowIso, nowIso, nowIso],
+  );
+  return rows.map(mapAdCampaign);
+}
+
+export async function getAdCampaign(id: bigint): Promise<AdCampaignRow | null> {
+  await ensureAdTables();
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT ${AD_CAMPAIGNS_COLUMNS} FROM ad_campaigns WHERE id = ?`,
+    [Number(id)],
+  );
+  return row ? mapAdCampaign(row) : null;
+}
+
+export async function createAdCampaign(input: AdCampaignInput): Promise<AdCampaignRow | null> {
+  await ensureAdTables();
+  const now = dateText(new Date());
+  const result = await executeRun(
+    `INSERT INTO ad_campaigns
+       (title, content_type, content_html, media_json, pin, buttons_json, schedule_mode,
+        scheduled_at, interval_minutes, next_run_at, enabled,
+        start_at, end_at, price, alliance_enabled, alliance_id, created_time, updated_time)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      input.title,
+      input.contentType,
+      input.contentHtml,
+      JSON.stringify(input.media),
+      input.pin ? 1 : 0,
+      JSON.stringify(input.buttons),
+      input.scheduleMode,
+      input.scheduledAt ? dateText(input.scheduledAt) : null,
+      input.intervalMinutes,
+      input.nextRunAt ? dateText(input.nextRunAt) : null,
+      input.enabled ? 1 : 0,
+      input.startAt ? dateText(input.startAt) : null,
+      input.endAt ? dateText(input.endAt) : null,
+      input.price,
+      input.allianceEnabled ? 1 : 0,
+      input.allianceId === null ? null : Number(input.allianceId),
+      now,
+      now,
+    ],
+  );
+  if (result.changes !== 1) return null;
+  return getAdCampaign(BigInt(result.lastInsertRowid));
+}
+
+export async function updateAdCampaign(
+  id: bigint,
+  input: AdCampaignInput,
+): Promise<AdCampaignRow | null> {
+  await ensureAdTables();
+  await executeRun(
+    `UPDATE ad_campaigns SET
+       title = ?, content_type = ?, content_html = ?, media_json = ?, pin = ?, buttons_json = ?,
+       schedule_mode = ?, scheduled_at = ?, interval_minutes = ?, next_run_at = ?,
+       enabled = ?, start_at = ?, end_at = ?, price = ?,
+       alliance_enabled = ?, alliance_id = ?, updated_time = ?
+     WHERE id = ?`,
+    [
+      input.title,
+      input.contentType,
+      input.contentHtml,
+      JSON.stringify(input.media),
+      input.pin ? 1 : 0,
+      JSON.stringify(input.buttons),
+      input.scheduleMode,
+      input.scheduledAt ? dateText(input.scheduledAt) : null,
+      input.intervalMinutes,
+      input.nextRunAt ? dateText(input.nextRunAt) : null,
+      input.enabled ? 1 : 0,
+      input.startAt ? dateText(input.startAt) : null,
+      input.endAt ? dateText(input.endAt) : null,
+      input.price,
+      input.allianceEnabled ? 1 : 0,
+      input.allianceId === null ? null : Number(input.allianceId),
+      dateText(new Date()),
+      Number(id),
+    ],
+  );
+  return getAdCampaign(id);
+}
+
+export async function setAdCampaignEnabled(id: bigint, enabled: boolean): Promise<boolean> {
+  await ensureAdTables();
+  const result = await executeRun(
+    `UPDATE ad_campaigns SET enabled = ?, updated_time = ? WHERE id = ?`,
+    [enabled ? 1 : 0, dateText(new Date()), Number(id)],
+  );
+  return result.changes > 0;
+}
+
+export async function markAdCampaignRun(input: {
+  id: bigint;
+  lastRunAt: Date;
+  nextRunAt: Date | null;
+  lastError: string | null;
+}): Promise<void> {
+  await ensureAdTables();
+  await executeRun(
+    `UPDATE ad_campaigns SET last_run_at = ?, next_run_at = ?, last_error = ?, updated_time = ?
+     WHERE id = ?`,
+    [
+      dateText(input.lastRunAt),
+      input.nextRunAt ? dateText(input.nextRunAt) : null,
+      input.lastError,
+      dateText(new Date()),
+      Number(input.id),
+    ],
+  );
+}
+
+export async function deleteAdCampaign(id: bigint): Promise<boolean> {
+  await ensureAdTables();
+  await executeRun(`DELETE FROM ad_publish_logs WHERE campaign_id = ?`, [Number(id)]);
+  await executeRun(`DELETE FROM ad_click_logs WHERE campaign_id = ?`, [Number(id)]);
+  const result = await executeRun(`DELETE FROM ad_campaigns WHERE id = ?`, [Number(id)]);
+  return result.changes > 0;
+}
+
+export async function insertAdPublishLog(input: {
+  campaignId: bigint;
+  chatId: string;
+  chatTitle: string | null;
+  messageId: number | null;
+  pinned: boolean;
+  status: string;
+  errorText: string | null;
+  publishedAt: Date;
+}): Promise<AdPublishLogRow | null> {
+  await ensureAdTables();
+  const result = await executeRun(
+    `INSERT INTO ad_publish_logs
+       (campaign_id, chat_id, chat_title, message_id, pinned, status, error_text, published_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      Number(input.campaignId),
+      input.chatId,
+      input.chatTitle,
+      input.messageId,
+      input.pinned ? 1 : 0,
+      input.status,
+      input.errorText,
+      dateText(input.publishedAt),
+    ],
+  );
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT * FROM ad_publish_logs WHERE id = ?`,
+    [result.lastInsertRowid],
+  );
+  return row ? mapAdPublishLog(row) : null;
+}
+
+export async function listAdPublishLogs(
+  campaignId?: bigint,
+  limit = 100,
+): Promise<AdPublishLogRow[]> {
+  await ensureAdTables();
+  const safeLimit = Math.min(Math.max(limit, 1), 500);
+  const rows = campaignId
+    ? await queryAll<Record<string, unknown>>(
+        `SELECT * FROM ad_publish_logs WHERE campaign_id = ?
+         ORDER BY id DESC LIMIT ?`,
+        [Number(campaignId), safeLimit],
+      )
+    : await queryAll<Record<string, unknown>>(
+        `SELECT * FROM ad_publish_logs ORDER BY id DESC LIMIT ?`,
+        [safeLimit],
+      );
+  return rows.map(mapAdPublishLog);
+}
+
+export async function markAdPublishLogUnpinned(id: bigint): Promise<boolean> {
+  await ensureAdTables();
+  const result = await executeRun(
+    `UPDATE ad_publish_logs SET unpinned_at = ? WHERE id = ? AND pinned = 1 AND unpinned_at IS NULL`,
+    [dateText(new Date()), Number(id)],
+  );
+  return result.changes > 0;
+}
+
+/**
+ * v4.0.4 指定广告在指定会话当前仍置顶的发布日志（至多 1 条，取最新）。
+ * 重复发布置顶广告前先查本条 → unpin 旧消息再 pin 新消息，
+ * 保证同一广告在同一会话始终只有一条置顶（不同广告互不影响）。
+ */
+export async function getActivePinnedAdLog(
+  campaignId: bigint,
+  chatId: string,
+): Promise<AdPublishLogRow | null> {
+  await ensureAdTables();
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT * FROM ad_publish_logs
+     WHERE campaign_id = ? AND chat_id = ? AND pinned = 1
+       AND unpinned_at IS NULL AND message_id IS NOT NULL
+     ORDER BY id DESC LIMIT 1`,
+    [Number(campaignId), chatId],
+  );
+  return row ? mapAdPublishLog(row) : null;
+}
+
+// —— v4.0.3 佣金联盟（ad_alliances）CRUD ——
+
+const AD_ALLIANCE_COLUMNS =
+  "id, name, icon_key, description, commission_type, commission_value, settlement_info, " +
+  "created_time, updated_time";
+
+function mapAdAlliance(row: Record<string, unknown>): AdAllianceRow {
+  const commissionTypeRaw = String(row.commission_type ?? "rate");
+  return {
+    id: toBigInt(row.id),
+    name: (row.name as string) ?? "",
+    iconKey: (row.icon_key as string) ?? "",
+    description: (row.description as string) ?? "",
+    commissionType: commissionTypeRaw === "fixed" ? "fixed" : "rate",
+    commissionValue: Number(row.commission_value ?? 0),
+    settlementInfo: (row.settlement_info as string) ?? "",
+    createdTime: toDate(row.created_time),
+    updatedTime: toDate(row.updated_time),
+  };
+}
+
+export async function listAdAlliances(): Promise<AdAllianceRow[]> {
+  await ensureAdTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT ${AD_ALLIANCE_COLUMNS} FROM ad_alliances ORDER BY id DESC`,
+  );
+  return rows.map(mapAdAlliance);
+}
+
+export async function getAdAlliance(id: bigint): Promise<AdAllianceRow | null> {
+  await ensureAdTables();
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT ${AD_ALLIANCE_COLUMNS} FROM ad_alliances WHERE id = ?`,
+    [Number(id)],
+  );
+  return row ? mapAdAlliance(row) : null;
+}
+
+export async function createAdAlliance(input: AdAllianceInput): Promise<AdAllianceRow | null> {
+  await ensureAdTables();
+  const now = dateText(new Date());
+  const result = await executeRun(
+    `INSERT INTO ad_alliances
+       (name, icon_key, description, commission_type, commission_value, settlement_info,
+        created_time, updated_time)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      input.name,
+      input.iconKey,
+      input.description,
+      input.commissionType,
+      input.commissionValue,
+      input.settlementInfo,
+      now,
+      now,
+    ],
+  );
+  if (result.changes !== 1) return null;
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT ${AD_ALLIANCE_COLUMNS} FROM ad_alliances WHERE id = ?`,
+    [result.lastInsertRowid],
+  );
+  return row ? mapAdAlliance(row) : null;
+}
+
+export async function updateAdAlliance(
+  id: bigint,
+  input: AdAllianceInput,
+): Promise<AdAllianceRow | null> {
+  await ensureAdTables();
+  await executeRun(
+    `UPDATE ad_alliances SET
+       name = ?, icon_key = ?, description = ?, commission_type = ?,
+       commission_value = ?, settlement_info = ?, updated_time = ?
+     WHERE id = ?`,
+    [
+      input.name,
+      input.iconKey,
+      input.description,
+      input.commissionType,
+      input.commissionValue,
+      input.settlementInfo,
+      dateText(new Date()),
+      Number(id),
+    ],
+  );
+  return getAdAlliance(id);
+}
+
+export async function deleteAdAlliance(id: bigint): Promise<boolean> {
+  await ensureAdTables();
+  const result = await executeRun(`DELETE FROM ad_alliances WHERE id = ?`, [Number(id)]);
+  return result.changes > 0;
+}
+
+/** 引用某佣金联盟的广告数（alliance_enabled=1 且 alliance_id=id；删除前守卫用） */
+export async function countAdCampaignsByAlliance(id: bigint): Promise<number> {
+  await ensureAdTables();
+  const row = await queryOne<{ total: number }>(
+    `SELECT COUNT(*) AS total FROM ad_campaigns WHERE alliance_enabled = 1 AND alliance_id = ?`,
+    [Number(id)],
+  );
+  return Number(row?.total ?? 0);
+}
+
+// —— v4.0.3 广告统计（发布流水/点击流水全量聚合） ——
+
+export interface AdPublishStats {
+  /** 全部发布记录数（含失败） */
+  total: number;
+  /** 成功送达的目标会话数 */
+  success: number;
+  lastPublishedAt: Date | null;
+}
+
+export async function getAdPublishStatsMap(): Promise<Map<string, AdPublishStats>> {
+  await ensureAdTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT campaign_id,
+       COUNT(*) AS total,
+       SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success,
+       MAX(published_at) AS last_published_at
+     FROM ad_publish_logs GROUP BY campaign_id`,
+  );
+  const map = new Map<string, AdPublishStats>();
+  for (const row of rows) {
+    map.set(String(row.campaign_id), {
+      total: Number(row.total ?? 0),
+      success: Number(row.success ?? 0),
+      lastPublishedAt: toDateOrNull(row.last_published_at),
+    });
+  }
+  return map;
+}
+
+export interface AdClickStats {
+  clicks: number;
+  lastClickedAt: Date | null;
+}
+
+export async function getAdClickStatsMap(): Promise<Map<string, AdClickStats>> {
+  await ensureAdTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT campaign_id, COUNT(*) AS clicks, MAX(created_time) AS last_clicked_at
+     FROM ad_click_logs GROUP BY campaign_id`,
+  );
+  const map = new Map<string, AdClickStats>();
+  for (const row of rows) {
+    map.set(String(row.campaign_id), {
+      clicks: Number(row.clicks ?? 0),
+      lastClickedAt: toDateOrNull(row.last_clicked_at),
+    });
+  }
+  return map;
+}
+
+export async function insertAdClickLog(campaignId: bigint, url: string): Promise<void> {
+  await ensureAdTables();
+  await executeRun(
+    `INSERT INTO ad_click_logs (campaign_id, url, created_time) VALUES (?, ?, ?)`,
+    [Number(campaignId), url, dateText(new Date())],
+  );
+}
+
+// —— v4.0.3 外部发布 API Key（api_keys）CRUD ——
+
+const API_KEY_COLUMNS =
+  "id, name, key_hash, key_prefix, key_suffix, enabled, last_used_at, created_time, updated_time";
+
+function mapApiKey(row: Record<string, unknown>): ApiKeyRow {
+  return {
+    id: toBigInt(row.id),
+    name: (row.name as string) ?? "",
+    keyHash: (row.key_hash as string) ?? "",
+    keyPrefix: (row.key_prefix as string) ?? "",
+    keySuffix: (row.key_suffix as string) ?? "",
+    enabled: toBoolean(row.enabled),
+    lastUsedAt: toDateOrNull(row.last_used_at),
+    createdTime: toDate(row.created_time),
+    updatedTime: toDate(row.updated_time),
+  };
+}
+
+export async function listApiKeys(): Promise<ApiKeyRow[]> {
+  await ensureAdTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT ${API_KEY_COLUMNS} FROM api_keys ORDER BY id DESC`,
+  );
+  return rows.map(mapApiKey);
+}
+
+export async function getApiKeyByHash(keyHash: string): Promise<ApiKeyRow | null> {
+  await ensureAdTables();
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT ${API_KEY_COLUMNS} FROM api_keys WHERE key_hash = ?`,
+    [keyHash],
+  );
+  return row ? mapApiKey(row) : null;
+}
+
+export async function getApiKey(id: bigint): Promise<ApiKeyRow | null> {
+  await ensureAdTables();
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT ${API_KEY_COLUMNS} FROM api_keys WHERE id = ?`,
+    [Number(id)],
+  );
+  return row ? mapApiKey(row) : null;
+}
+
+export async function createApiKeyRecord(input: {
+  name: string;
+  keyHash: string;
+  keyPrefix: string;
+  keySuffix: string;
+}): Promise<ApiKeyRow | null> {
+  await ensureAdTables();
+  const now = dateText(new Date());
+  const result = await executeRun(
+    `INSERT INTO api_keys (name, key_hash, key_prefix, key_suffix, enabled, created_time, updated_time)
+     VALUES (?, ?, ?, ?, 1, ?, ?)`,
+    [input.name, input.keyHash, input.keyPrefix, input.keySuffix, now, now],
+  );
+  if (result.changes !== 1) return null;
+  return getApiKey(BigInt(result.lastInsertRowid));
+}
+
+export async function setApiKeyEnabled(id: bigint, enabled: boolean): Promise<boolean> {
+  await ensureAdTables();
+  const result = await executeRun(
+    `UPDATE api_keys SET enabled = ?, updated_time = ? WHERE id = ?`,
+    [enabled ? 1 : 0, dateText(new Date()), Number(id)],
+  );
+  return result.changes > 0;
+}
+
+export async function touchApiKeyUsed(id: bigint): Promise<void> {
+  await ensureAdTables();
+  await executeRun(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, [
+    dateText(new Date()),
+    Number(id),
+  ]);
+}
+
+export async function deleteApiKey(id: bigint): Promise<boolean> {
+  await ensureAdTables();
+  const result = await executeRun(`DELETE FROM api_keys WHERE id = ?`, [Number(id)]);
+  return result.changes > 0;
+}

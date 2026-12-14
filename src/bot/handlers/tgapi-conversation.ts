@@ -122,6 +122,7 @@ function parseBotFeatureConfigFallback(): BotFeatureConfig {
     checkin: { enabled: false, basePoints: 5, streakBonus: 2, maxStreakBonus: 10 },
     keywords: { enabled: false },
     moderation: { enabled: false, action: "both", warnText: null },
+    adBot: { enabled: false, campaignIds: [] },
     interfaceMode: "inline",
   } as BotFeatureConfig;
 }

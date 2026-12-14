@@ -90,3 +90,40 @@ export function generateSessionId(length = 16): string {
   }
   return Buffer.from(bytes).toString("base64url");
 }
+
+/**
+ * SHA-256 摘要（v4.0.3 API Key 哈希存储 / 广告点击令牌签名共用）。
+ * Node 形态：node:crypto createHash（同步语义封装为 Promise 统一调用面）；
+ * Edge 形态：WebCrypto crypto.subtle.digest（标准实现，语义等价）。
+ * 入参仅接受 UTF-8 字符串；返回十六进制小写摘要。
+ */
+export async function sha256Hex(value: string): Promise<string> {
+  if (!isEdgeRuntime) {
+    return nodeCrypto().createHash("sha256").update(value, "utf8").digest("hex");
+  }
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * HMAC-SHA256 摘要（v4.0.3 广告点击追踪令牌防伪签名：secret 在服务端生成，
+ * 令牌不可伪造、跳转目标不可篡改）。返回十六进制小写摘要。
+ */
+export async function hmacSha256Hex(secret: string, value: string): Promise<string> {
+  if (!isEdgeRuntime) {
+    return nodeCrypto().createHmac("sha256", secret).update(value, "utf8").digest("hex");
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(signature))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}

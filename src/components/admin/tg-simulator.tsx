@@ -204,6 +204,69 @@ function MenuKeyboard({
   );
 }
 
+/** v4.0.2 广告预览消息：telegramHtml 与真实发布同一管道产出 */
+export interface AdPreviewMessage {
+  title: string;
+  /** 发布用的 Telegram HTML（services/rich-html.ts 转换产物） */
+  telegramHtml: string;
+  media: { type: "photo" | "video"; url: string }[];
+  pin: boolean;
+  /** v4.0.4 内嵌按钮行列（消息底部蓝色按钮；空 = 无按钮；发布时经 reply_markup 携带） */
+  buttons?: { text: string }[][];
+}
+
+/** v4.0.4 广告内嵌按钮预览：与 Telegram 内嵌键盘同款分行蓝色按钮 */
+function AdInlineButtons({ buttons }: { buttons: AdPreviewMessage["buttons"] }) {
+  if (!buttons || buttons.length === 0) return null;
+  return (
+    <div className="mt-1 w-full space-y-[2px]">
+      {buttons.map((row, rowIndex) => (
+        <div key={rowIndex} className="flex gap-[3px]">
+          {row.map((button, buttonIndex) => (
+            <button
+              key={`${rowIndex}-${buttonIndex}`}
+              type="button"
+              className="min-w-0 flex-1 truncate rounded-lg bg-[#3390ec]/12 px-2 py-2 text-center text-sm font-medium text-[#3390ec] transition-colors hover:bg-[#3390ec]/20 active:bg-[#3390ec]/25"
+              title={button.text}
+            >
+              {button.text}
+            </button>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** 广告媒体宫格：1 件全宽；2 件两列；3 件及以上三列（与 Telegram 相册一致） */
+function AdMediaGrid({ media }: { media: AdPreviewMessage["media"] }) {
+  if (media.length === 0) return null;
+  const cols = media.length === 1 ? "grid-cols-1" : media.length === 2 ? "grid-cols-2" : "grid-cols-3";
+  return (
+    <div className={`grid gap-[2px] overflow-hidden rounded-lg ${cols}`}>
+      {media.map((item, index) =>
+        item.type === "video" ? (
+          <video
+            key={index}
+            src={item.url}
+            controls
+            playsInline
+            muted
+            className={media.length === 1 ? "max-h-64 w-full bg-black object-cover" : "h-28 w-full bg-black object-cover"}
+          />
+        ) : (
+          <img
+            key={index}
+            src={item.url}
+            alt={`广告媒体 ${index + 1}`}
+            className={media.length === 1 ? "max-h-64 w-full object-cover" : "h-28 w-full object-cover"}
+          />
+        ),
+      )}
+    </div>
+  );
+}
+
 /**
  * TgSimulator 属性（v2.1.16）：机器人管理页「消息内嵌按钮」弹窗与
  * TGAPI申请 弹窗共用同一仿真屏；TGAPI 扩展 props（showMenuInPrivate /
@@ -255,6 +318,12 @@ export interface TgSimulatorProps {
   onReplyButtonClick?: (button: CustomKeyboardButton) => void | Promise<void>;
   /** v2.2.1 静默发送：宿主自行追加全部机器人消息（对话流程仿真），不再插入 loading 气泡 */
   silentUserSend?: boolean;
+  /**
+   * v4.0.3 广告配置预览：传入后按配置顺序在消息流顶部渲染每条所选广告的
+   * 消息气泡，内容与发布到群组/频道完全一致（同一条 Telegram HTML 管道 +
+   * 相同媒体宫格 + 联盟头）。
+   */
+  adPreview?: AdPreviewMessage[] | null;
 }
 
 /**
@@ -302,6 +371,7 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
   onReplyButtonClick,
   silentUserSend = false,
   commands,
+  adPreview = null,
 }, ref) {
   const history = useRef<string[]>([]);
   const [messages, setMessages] = useState<SimMessage[]>([]);
@@ -745,6 +815,37 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
             {systemNote ?? "机器人已就绪，下方为消息内嵌按钮实时预览"}
           </span>
         </div>
+
+        {/* v4.0.3 广告配置预览：开启广告配置并选择多条广告后，按发布顺序渲染每条
+            广告消息气泡（与真实发布同一条 Telegram HTML 管道 + 相同媒体宫格） */}
+        {adPreview && adPreview.length > 0
+          ? adPreview.map((message, index) => (
+              <div key={`ad-preview-${index}`} className="flex max-w-[86%] flex-col items-start">
+                <div className="w-full rounded-2xl rounded-bl-md bg-white px-3 py-2 shadow-sm">
+                  <p className="mb-0.5 text-sm font-semibold" style={{ color: nameColor(botName) }}>
+                    {botName}
+                  </p>
+                  {message.media.length > 0 ? (
+                    <div className="space-y-1.5">
+                      <AdMediaGrid media={message.media} />
+                      {message.telegramHtml ? (
+                        <div className="tg-html break-words text-sm leading-relaxed text-[#0f0f0f]" dangerouslySetInnerHTML={{ __html: message.telegramHtml }} />
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="tg-html break-words text-sm leading-relaxed text-[#0f0f0f]" dangerouslySetInnerHTML={{ __html: message.telegramHtml || "（无内容）" }} />
+                  )}
+                  <AdInlineButtons buttons={message.buttons} />
+                </div>
+                <p className="mt-0.5 text-sm text-white/95 [text-shadow:0_1px_2px_rgba(0,0,0,0.35)]">
+                  {clock}
+                  <span className="ml-2 rounded-full bg-black/25 px-2 py-0.5 text-xs">
+                    📣 广告 {index + 1}/{adPreview.length}{message.pin ? " · 发布后置顶" : ""}
+                  </span>
+                </p>
+              </div>
+            ))
+          : null}
 
         {/* v2.0.5：验证提示消息在私聊视图（私聊验证）与群聊视图（群内验证消息）均渲染 ——
             群内验证模式下真实行为就是机器人在群内发送该消息 */}

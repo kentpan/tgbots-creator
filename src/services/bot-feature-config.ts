@@ -63,6 +63,18 @@ export interface ModerationFeatureConfig {
   warnText: string | null;
 }
 
+/**
+ * v4.0.3 广告配置面板：开启后该机器人成为广告机器人，把所选的多条广告
+ * （adBot.campaignIds，数组顺序 = 发布顺序）发布到其登记的群组（group_bot_admins）；
+ * 多个广告机器人允许关联同一条广告。
+ * 兼容读取 v4.0.2 旧单值形态 adBot.campaignId（读取时展开为数组，不写回）。
+ */
+export interface AdBotFeatureConfig {
+  enabled: boolean;
+  /** 关联的广告 id 有序列表（ad_campaigns.id 十进制字符串；空数组 = 开关开启但未选择广告） */
+  campaignIds: string[];
+}
+
 export interface BotFeatureConfig {
   /** 内嵌按钮面板（menu_config 是否生效） */
   menu: { enabled: boolean };
@@ -94,6 +106,8 @@ export interface BotFeatureConfig {
   keywords: KeywordsFeatureConfig;
   /** v3.0.6 群管家套件：违规词防护面板 */
   moderation: ModerationFeatureConfig;
+  /** v4.0.1 广告机器人面板 */
+  adBot: AdBotFeatureConfig;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -169,6 +183,27 @@ function parseModeration(raw: unknown): ModerationFeatureConfig {
   };
 }
 
+function parseAdBot(raw: unknown): AdBotFeatureConfig {
+  const cfg = asRecord(raw);
+  // v4.0.3 有序多选：campaignIds 数组（保序去重，只收数字字符串）
+  const campaignIds: string[] = [];
+  if (Array.isArray(cfg.campaignIds)) {
+    const seen = new Set<string>();
+    for (const item of cfg.campaignIds) {
+      const id = typeof item === "string" && /^\d+$/.test(item) ? item : null;
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        campaignIds.push(id);
+      }
+    }
+  }
+  // 兼容 v4.0.2 旧单值形态：campaignId → 首位
+  if (campaignIds.length === 0 && typeof cfg.campaignId === "string" && /^\d+$/.test(cfg.campaignId)) {
+    campaignIds.push(cfg.campaignId);
+  }
+  return { enabled: parseBoolean(cfg.enabled) ?? false, campaignIds };
+}
+
 function parseCommandIds(raw: unknown): number[] {
   return Array.isArray(raw)
     ? raw.filter((item): item is number => typeof item === "number" && Number.isFinite(item))
@@ -221,6 +256,7 @@ export function parseBotFeatureConfig(configRaw: string, hasMenuConfig: boolean)
     checkin: parseCheckin(root.checkin),
     keywords: parseKeywords(root.keywords),
     moderation: parseModeration(root.moderation),
+    adBot: parseAdBot(root.adBot),
   };
 }
 

@@ -68,7 +68,7 @@ function checkpointDb(dbFile) {
   }
   return false;
 }
-for (const dbFile of ["prisma/bot-groups.db", "db/custom.db"]) {
+for (const dbFile of ["prisma/tgbots-creator.db", "db/custom.db"]) {
   if (!checkpointDb(dbFile)) {
     console.error(`❌ ${dbFile} WAL checkpoint 重试 5 次仍失败：包内数据库可能缺数据，中止打包。请稍后重试或停掉 dev server 再打包。`);
     process.exit(1);
@@ -127,7 +127,7 @@ function dumpShippedConfig(dbFile) {
     console.log(`   · #${m.id} ${m.name} type=${m.type} enabled=${m.enabled}`);
   }
 }
-dumpShippedConfig(path.join(root, "prisma/bot-groups.db"));
+dumpShippedConfig(path.join(root, "prisma/tgbots-creator.db"));
 dumpShippedConfig(path.join(root, "db/custom.db"));
 
 /**
@@ -138,9 +138,18 @@ dumpShippedConfig(path.join(root, "db/custom.db"));
  * 清除下列键（只影响包内副本，沙盒本地库不受任何影响）:
  * - telegram.transport_mode：删除 → 运行时取产品默认 auto（按部署形态自适应 Webhook/轮询）
  * - telegram.pending_groups：沙盒建群向导的临时待绑定态，随包分发无意义
+ * - ads.click_secret：广告点击令牌签名 secret（v4.0.3 运行时首用自动生成，各部署独立）
+ * - ads_cron_token：广告定时回调内部令牌（v4.0.4 运行时首用自动生成，各部署独立）
+ * - ads.edge_tick_at：v4.0.4 Edge 请求伴跑节流时间戳（沙盒测试残留，随包无意义）
  * 清洗结果与随包配置一并打印，交付前逐项核对。
  */
-const SANDBOX_RESIDUE_KEYS = ["telegram.transport_mode", "telegram.pending_groups"];
+const SANDBOX_RESIDUE_KEYS = [
+  "telegram.transport_mode",
+  "telegram.pending_groups",
+  "ads.click_secret",
+  "ads_cron_token",
+  "ads.edge_tick_at",
+];
 
 function sanitizeShippedDb(dbFile) {
   if (!existsSync(dbFile)) return;
@@ -196,7 +205,7 @@ const skipNames = new Set([
   "node_modules",
   ".vercel",
   // v2.2.1：prisma/snapshots/ 是开发期数据库备份（v2.2.0 误入包导致 zip 膨胀 1.1MB→2.8MB），
-  // 发布包只随 prisma/bot-groups.db 主库 + schema.sql，备份不入包
+  // 发布包只随 prisma/tgbots-creator.db 主库 + schema.sql，备份不入包
   "snapshots",
 ]);
 // SQLite 运行时伴生文件不入包：WAL checkpoint(TRUNCATE) 后 -wal 已是 0 字节，
@@ -226,18 +235,38 @@ for (const d of includeDirs) {
 
 // 4.4 版本化 schema 升级：本地 SQLite staging 副本与线上 D1 使用同一文件名规则。
 //     只操作 staging 副本，不修改开发者当前数据库；无升级文件时零操作。
+//     v4.0.3 起迁移可含裸 ALTER（SQLite 无 ADD COLUMN IF NOT EXISTS；本地幂等由
+//     应用层列探测承担）—— 与部署工作流同规则：先经 scripts/d1-upgrade-filter.mjs
+//     按 staging 库 sqlite_master 清单幂等过滤（已存在的列剔除 ALTER、CREATE 归一
+//     IF NOT EXISTS），只执行真实增量；重复打包零写入、绝不因列已就位而中断。
 const versionedUpgrade = path.join(stage, "prisma", `sql-upgrade-v${pkg.version}.sql`);
 if (existsSync(versionedUpgrade)) {
-  const sql = readFileSync(versionedUpgrade, "utf8");
-  for (const dbRel of ["prisma/bot-groups.db"]) {
+  for (const dbRel of ["prisma/tgbots-creator.db"]) {
     const stagedDb = path.join(stage, dbRel);
     if (!existsSync(stagedDb)) continue;
     const db = new DatabaseSync(stagedDb);
     try {
       db.exec("PRAGMA foreign_keys=ON;");
+      const inventory = db
+        .prepare(
+          "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name != '_sync_meta'",
+        )
+        .all();
+      const invPath = path.join(stage, "package-upgrade-inv.json");
+      const outPath = path.join(stage, "package-upgrade-final.sql");
+      writeFileSync(invPath, JSON.stringify(inventory));
+      execSync(
+        `node "${path.join(root, "scripts", "d1-upgrade-filter.mjs")}" "${versionedUpgrade}" "${invPath}" "${outPath}"`,
+        { stdio: "pipe" },
+      );
+      const filteredSql = readFileSync(outPath, "utf8");
+      if (!filteredSql.trim()) {
+        console.log(`   ✓ staging 已含全部 v${pkg.version} 增量（幂等过滤后零写入）: ${dbRel}`);
+        continue;
+      }
       db.exec("BEGIN IMMEDIATE;");
       try {
-        db.exec(sql);
+        db.exec(filteredSql);
         db.exec("COMMIT;");
       } catch (error) {
         db.exec("ROLLBACK;");
@@ -258,7 +287,7 @@ if (existsSync(versionedUpgrade)) {
 
 // 4.5 沙盒残留清洗（staging 副本上执行，绝不写回沙盒本地库），随后从副本读出
 //     随包全局配置/验证方式打印 —— 这里才是真正随包分发的最终数据，交付前逐项核对
-for (const dbFile of ["prisma/bot-groups.db", "db/custom.db"]) {
+for (const dbFile of ["prisma/tgbots-creator.db", "db/custom.db"]) {
   sanitizeShippedDb(path.join(stage, dbFile));
   dumpShippedConfig(path.join(stage, dbFile));
 }
@@ -309,7 +338,7 @@ function dumpDbToSql(dbFile, outFile) {
 }
 
 const shippedSqlBackup = path.join(stage, "prisma", `tgbots-creator-v${pkg.version}.sql`);
-dumpDbToSql(path.join(stage, "prisma/bot-groups.db"), shippedSqlBackup);
+dumpDbToSql(path.join(stage, "prisma/tgbots-creator.db"), shippedSqlBackup);
 // 沙盒 prisma/ 同步留存一份最新备份（与包内内容一致）
 cpSync(shippedSqlBackup, path.join(root, "prisma", `tgbots-creator-v${pkg.version}.sql`));
 
@@ -392,7 +421,7 @@ function stripSqliteSidecars(dir) {
     }
   }
 }
-for (const dbFile of ["prisma/bot-groups.db", "db/custom.db"]) {
+for (const dbFile of ["prisma/tgbots-creator.db", "db/custom.db"]) {
   stripSqliteSidecars(path.dirname(path.join(stage, dbFile)));
 }
 
@@ -404,9 +433,10 @@ writeFileSync(
     `# 版本：v${pkg.version}`,
     "",
     "DATABASE_URL=file:./db/custom.db",
-    "DATABASE_URI=file:./prisma/bot-groups.db",
+    "DATABASE_URI=file:./prisma/tgbots-creator.db",
     "",
     `NEXT_PUBLIC_APP_VERSION=${pkg.version}`,
+    "PORT=3000",
     "",
     "# ---- Telegram 代理总开关（v2.2.5）----",
     "# 全站所有对 api.telegram.org 的请求按此唯一外层开关：",

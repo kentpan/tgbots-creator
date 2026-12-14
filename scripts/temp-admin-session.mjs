@@ -3,7 +3,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, pbkdf2Sync, randomBytes } from "node:crypto";
 
-const DB = "prisma/bot-groups.db";
+const DB = "prisma/tgbots-creator.db";
 const USERNAME = "temp-verify-227";
 
 // 与 src/lib/password.ts 同构：pbkdf2$100000$salt_b64$hash_b64（SHA-256，64 字节）

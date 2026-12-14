@@ -55,11 +55,14 @@ do_start() {
   ) &
   disown $! 2>/dev/null || true
 
-  # 等待 next dev 进程出现并记录（此时它已是 init 收养的孤儿/新会话组长）
+  # 等待 next dev 进程出现并记录（此时它已是 init 收养的孤儿/新会话组长）。
+  # 记录进程组 ID（PGID）而非 sh 的 PID：setsid 后 npm run dev 是会话组长，
+  # stop 时按负 PID 发送信号才能一次清理 npm/sh/next 整棵子树。
   for _ in $(seq 1 15); do
     svc="$(pgrep -f 'next dev' 2>/dev/null | head -1)"
     if [ -n "$svc" ]; then
-      echo "$svc" > "$PIDFILE"
+      pgid="$(ps -o pgid= -p "$svc" 2>/dev/null | tr -d ' ')"
+      echo "${pgid:-$svc}" > "$PIDFILE"
       break
     fi
     sleep 1

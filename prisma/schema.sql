@@ -436,3 +436,82 @@ CREATE TABLE IF NOT EXISTS "bot_badwords" (
   "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS "idx_bot_badwords_bot" ON "bot_badwords"("bot_id", "enabled");
+
+-- v4.0.2~v4.0.4 广告配置：只含广告本身数据（名称/内容/媒体/内嵌按钮/置顶/调度/发布时段/价格/佣金联盟）；
+-- 发布账号与目标会话由机器人功能配置（bots.config.adBot）与机器人登记群组（group_bot_admins）提供
+CREATE TABLE IF NOT EXISTS "ad_campaigns" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "title" TEXT NOT NULL,
+  "content_type" TEXT NOT NULL DEFAULT 'text',
+  "content_html" TEXT NOT NULL DEFAULT '',
+  "media_json" TEXT NOT NULL DEFAULT '[]',
+  "pin" INTEGER NOT NULL DEFAULT 0,
+  "buttons_json" TEXT NOT NULL DEFAULT '[]',
+  "schedule_mode" TEXT NOT NULL DEFAULT 'manual',
+  "scheduled_at" TEXT,
+  "interval_minutes" INTEGER,
+  "next_run_at" TEXT,
+  "enabled" INTEGER NOT NULL DEFAULT 1,
+  "last_run_at" TEXT,
+  "last_error" TEXT,
+  "start_at" TEXT,
+  "end_at" TEXT,
+  "price" REAL,
+  "alliance_enabled" INTEGER NOT NULL DEFAULT 0,
+  "alliance_id" INTEGER,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_ad_campaigns_due" ON "ad_campaigns"("enabled", "next_run_at");
+
+-- v4.0.2 广告配置：每个目标会话的发布/置顶结果流水（管理端可追溯、可取消置顶）
+CREATE TABLE IF NOT EXISTS "ad_publish_logs" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "campaign_id" INTEGER NOT NULL,
+  "chat_id" TEXT NOT NULL,
+  "chat_title" TEXT,
+  "message_id" INTEGER,
+  "pinned" BOOLEAN NOT NULL DEFAULT 0,
+  "unpinned_at" DATETIME,
+  "status" TEXT NOT NULL,
+  "error_text" TEXT,
+  "published_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_ad_publish_logs_campaign" ON "ad_publish_logs"("campaign_id", "published_at" DESC);
+
+-- v4.0.3 佣金联盟：名称/图标/介绍/佣金（比例或固定）/结算说明（广告配置页维护）
+CREATE TABLE IF NOT EXISTS "ad_alliances" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "name" TEXT NOT NULL,
+  "icon_key" TEXT NOT NULL DEFAULT '',
+  "description" TEXT NOT NULL DEFAULT '',
+  "commission_type" TEXT NOT NULL DEFAULT 'rate',
+  "commission_value" REAL NOT NULL DEFAULT 0,
+  "settlement_info" TEXT NOT NULL DEFAULT '',
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- v4.0.3 广告点击统计：发布时正文/文案 http(s) 链接改写为签名令牌跳转，
+-- 点击先落库再 302（不采集用户 PII，仅广告 id 与目标 URL）
+CREATE TABLE IF NOT EXISTS "ad_click_logs" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "campaign_id" INTEGER NOT NULL,
+  "url" TEXT NOT NULL,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_ad_click_logs_campaign" ON "ad_click_logs"("campaign_id", "created_time" DESC);
+
+-- v4.0.3 外部发布 API Key：完整 Key 仅创建时返回一次，库内只存 SHA-256 哈希
+CREATE TABLE IF NOT EXISTS "api_keys" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "name" TEXT NOT NULL,
+  "key_hash" TEXT NOT NULL,
+  "key_prefix" TEXT NOT NULL,
+  "key_suffix" TEXT NOT NULL,
+  "enabled" INTEGER NOT NULL DEFAULT 1,
+  "last_used_at" TEXT,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "idx_api_keys_hash" ON "api_keys"("key_hash");

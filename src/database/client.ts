@@ -91,7 +91,7 @@ async function resolveDatabaseUri(): Promise<{ file: string; display: string }> 
   const uri = (process.env.DATABASE_URI ?? "").trim();
   if (!uri) {
     throw new Error(
-      "DATABASE_URI is not configured; add it to .env (e.g. DATABASE_URI=file:./prisma/bot-groups.db)",
+      "DATABASE_URI is not configured; add it to .env (e.g. DATABASE_URI=file:./prisma/tgbots-creator.db)",
     );
   }
   if (uri === ":memory:" || uri === "file::memory:" || uri === "file::memory:?cache=shared") {

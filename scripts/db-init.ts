@@ -38,6 +38,11 @@ const PERMISSIONS: { code: string; name: string; description: string; sort: numb
   { code: "ai:manage", name: "管理AI配置", description: "创建编辑删除 AI 模型并设置默认模型", sort: 22 },
   { code: "tgapi:view", name: "查看TGAPI申请", description: "浏览 TGAPI 申请机器人与解锁用户", sort: 23 },
   { code: "tgapi:manage", name: "管理TGAPI申请", description: "创建编辑 TGAPI 申请机器人与解锁配置", sort: 24 },
+  { code: "ads:view", name: "查看广告配置", description: "浏览广告投放配置、定时计划与发布记录", sort: 25 },
+  { code: "ads:manage", name: "管理广告配置", description: "创建编辑广告配置、手动发布、取消置顶与删除", sort: 26 },
+  // v4.0.3：外部发布接口（Bearer apikey）凭据管理（super_admin 授予，operator 不默认）
+  { code: "apikeys:view", name: "查看API Key", description: "浏览外部发布接口的调用凭据", sort: 27 },
+  { code: "apikeys:manage", name: "管理API Key", description: "创建、停用与删除外部发布接口调用凭据", sort: 28 },
 ];
 
 const OPERATOR_PERMISSION_CODES = [
@@ -51,6 +56,7 @@ const OPERATOR_PERMISSION_CODES = [
   "bots:view",
   "devaccounts:view",
   "tgapi:view",
+  "ads:view",
   "logs:view",
 ];
 
@@ -77,6 +83,7 @@ const MENUS: {
       { title: "指令管理", path: "/admin/bots/commands", icon: "⌨️", sort: 3, permission: "bots:view" },
       { title: "开发者账号", path: "/admin/developer-accounts", icon: "☎️", sort: 4, permission: "devaccounts:view" },
       { title: "TGAPI申请", path: "/admin/tgapi", icon: "🔑", sort: 5, permission: "tgapi:view" },
+      { title: "广告配置", path: "/admin/ads", icon: "📣", sort: 6, permission: "ads:view" },
     ],
   },
   { title: "验证方式", path: "/admin/verification-methods", icon: "🔐", sort: 5, permission: "methods:view" },
@@ -84,12 +91,14 @@ const MENUS: {
   { title: "角色权限", path: "/admin/roles", icon: "🛡️", sort: 7, permission: "roles:view" },
   { title: "菜单管理", path: "/admin/menus", icon: "🧭", sort: 8, permission: "menus:view" },
   { title: "系统设置", path: "/admin/settings", icon: "⚙️", sort: 9, permission: "settings:view" },
-  { title: "AI 配置", path: "/admin/ai", icon: "🧠", sort: 10, permission: "ai:view" },
-  { title: "操作日志", path: "/admin/logs", icon: "📜", sort: 11, permission: "logs:view" },
+  // v4.0.3：API Key 管理（外部发布接口凭据），放在系统设置后面
+  { title: "API Key 管理", path: "/admin/api-keys", icon: "🔑", sort: 10, permission: "apikeys:view" },
+  { title: "AI 配置", path: "/admin/ai", icon: "🧠", sort: 11, permission: "ai:view" },
+  { title: "操作日志", path: "/admin/logs", icon: "📜", sort: 12, permission: "logs:view" },
   // v2.2.5：API 日志（Webhook / TGAPI 申请 / 一键部署 / Bot API 调用全流程日志 + 图表看板）
-  { title: "API 日志", path: "/admin/api-logs", icon: "📡", sort: 12, permission: "logs:view" },
+  { title: "API 日志", path: "/admin/api-logs", icon: "📡", sort: 13, permission: "logs:view" },
   // v2.2.3：备份管理（表数据导出 / 定时备份 / 备份列表 下载·导入·删除）
-  { title: "备份管理", path: "/admin/backup", icon: "💾", sort: 13, permission: "settings:view" },
+  { title: "备份管理", path: "/admin/backup", icon: "💾", sort: 14, permission: "settings:view" },
 ];
 
 async function ensureMigrations(): Promise<void> {
@@ -465,9 +474,59 @@ async function ensureMigrations(): Promise<void> {
   await executeRun(
     `CREATE INDEX IF NOT EXISTS "idx_tgapi_bot_users_bot" ON "tgapi_bot_users"("bot_id")`,
   );
-  console.log(
-    "Migrations ensured: bots, developer_accounts, group_bot_admins, bot_commands, privacy_mode, require_approval, xianyu_products, xianyu_delivery_logs, verify_codes, ai_providers, ai_usage_logs, bot_sessions, invite_links, chat_messages, tgapi_unlocks, tgapi_bot_users",
+  // v4.0.2/v4.0.3 广告配置：广告本身数据（名称/富文本/媒体/置顶/调度/发布时段/价格/佣金联盟），
+  // 与 prisma/schema.sql、sql-upgrade-v4.0.4.sql（v4.0.0~v4.0.3 已并入）同构；旧结构
+  // （v4.0.0/4.0.1）重建与新列补齐均由 ensureAdTables 列探测兜底
+  await executeRun(
+    `CREATE TABLE IF NOT EXISTS "ad_campaigns" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "title" TEXT NOT NULL,
+      "content_type" TEXT NOT NULL DEFAULT 'text',
+      "content_html" TEXT NOT NULL DEFAULT '',
+      "media_json" TEXT NOT NULL DEFAULT '[]',
+      "pin" INTEGER NOT NULL DEFAULT 0,
+      "schedule_mode" TEXT NOT NULL DEFAULT 'manual',
+      "scheduled_at" TEXT,
+      "interval_minutes" INTEGER,
+      "next_run_at" TEXT,
+      "enabled" INTEGER NOT NULL DEFAULT 1,
+      "last_run_at" TEXT,
+      "last_error" TEXT,
+      "start_at" TEXT,
+      "end_at" TEXT,
+      "price" REAL,
+      "alliance_enabled" INTEGER NOT NULL DEFAULT 0,
+      "alliance_id" INTEGER,
+      "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
   );
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_ad_campaigns_due" ON "ad_campaigns"("enabled", "next_run_at")`,
+  );
+  await executeRun(
+    `CREATE TABLE IF NOT EXISTS "ad_publish_logs" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "campaign_id" INTEGER NOT NULL,
+      "chat_id" TEXT NOT NULL,
+      "chat_title" TEXT,
+      "message_id" INTEGER,
+      "pinned" BOOLEAN NOT NULL DEFAULT 0,
+      "unpinned_at" DATETIME,
+      "status" TEXT NOT NULL,
+      "error_text" TEXT,
+      "published_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+  );
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_ad_publish_logs_campaign" ON "ad_publish_logs"("campaign_id", "published_at" DESC)`,
+  );
+  console.log(
+    "Migrations ensured: bots, developer_accounts, group_bot_admins, bot_commands, privacy_mode, require_approval, xianyu_products, xianyu_delivery_logs, verify_codes, ai_providers, ai_usage_logs, bot_sessions, invite_links, chat_messages, tgapi_unlocks, tgapi_bot_users, ad_campaigns, ad_publish_logs",
+  );
+  // v4.0.2：旧结构 ad_campaigns（v4.0.0/4.0.1）在 ensureAdTables 列探测中数据保留重建
+  const { ensureAdTables } = await import("@/database/operations");
+  await ensureAdTables();
 }
 
 async function ensureSchema(): Promise<void> {
