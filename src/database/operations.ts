@@ -3727,12 +3727,17 @@ export interface AdAllianceInput {
   settlementInfo: string;
 }
 
-/** v4.0.3 外部 API Key（api_keys 行）；完整 Key 仅创建时返回一次，库内只存 SHA-256 哈希 */
+/**
+ * v4.0.3 外部 API Key（api_keys 行）；鉴权按 SHA-256 哈希比对，
+ * v4.0.5 起完整 Key 同时随 key_plain 存库（支持随时完整显示 + 复制）。
+ */
 export interface ApiKeyRow {
   id: bigint;
   name: string;
-  /** SHA-256 十六进制哈希 */
+  /** SHA-256 十六进制哈希（鉴权比对用） */
   keyHash: string;
+  /** 完整 Key（v4.0.5 起随库存储；旧版 Key 为 NULL，无法完整显示） */
+  keyPlain: string | null;
   /** 展示用前缀（如 tgak-8f3a2b） */
   keyPrefix: string;
   /** 展示用后 4 位 */
@@ -3783,6 +3788,11 @@ const AD_CAMPAIGNS_UPGRADE_COLUMNS: { column: string; ddl: string }[] = [
   { column: "alliance_enabled", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "alliance_enabled" INTEGER NOT NULL DEFAULT 0` },
   { column: "alliance_id", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "alliance_id" INTEGER` },
   { column: "buttons_json", ddl: `ALTER TABLE "ad_campaigns" ADD COLUMN "buttons_json" TEXT NOT NULL DEFAULT '[]'` },
+];
+
+/** api_keys 运行时列探测补齐（v4.0.5 key_plain；SQLite 无 ADD COLUMN IF NOT EXISTS） */
+const AD_API_KEY_UPGRADE_COLUMNS: { column: string; ddl: string }[] = [
+  { column: "key_plain", ddl: `ALTER TABLE "api_keys" ADD COLUMN "key_plain" TEXT` },
 ];
 
 /**
@@ -3843,12 +3853,14 @@ export function ensureAdTables(): Promise<void> {
       await executeRun(
         `CREATE INDEX IF NOT EXISTS "idx_ad_click_logs_campaign" ON "ad_click_logs"("campaign_id", "created_time" DESC)`,
       );
-      // v4.0.3 外部发布 API Key（完整 Key 仅创建时返回一次，库内只存 SHA-256 哈希）
+      // v4.0.3 外部发布 API Key（鉴权按 key_hash 比对；v4.0.5 起完整 Key 随 key_plain 存库，
+      // 支持管理后台随时完整显示 + 复制；旧版 Key 该列为 NULL）
       await executeRun(
         `CREATE TABLE IF NOT EXISTS "api_keys" (
           "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
           "name" TEXT NOT NULL,
           "key_hash" TEXT NOT NULL,
+          "key_plain" TEXT,
           "key_prefix" TEXT NOT NULL,
           "key_suffix" TEXT NOT NULL,
           "enabled" INTEGER NOT NULL DEFAULT 1,
@@ -3860,12 +3872,34 @@ export function ensureAdTables(): Promise<void> {
       await executeRun(
         `CREATE UNIQUE INDEX IF NOT EXISTS "idx_api_keys_hash" ON "api_keys"("key_hash")`,
       );
+      // v4.0.5 API Key 调用统计流水：外部发布接口每次调用一行（成败/状态码/响应时长/IP/摘要）
+      await executeRun(
+        `CREATE TABLE IF NOT EXISTS "api_key_call_logs" (
+          "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+          "key_id" INTEGER NOT NULL,
+          "success" INTEGER NOT NULL DEFAULT 0,
+          "status_code" INTEGER,
+          "latency_ms" INTEGER,
+          "ip" TEXT,
+          "detail" TEXT,
+          "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )`,
+      );
+      await executeRun(
+        `CREATE INDEX IF NOT EXISTS "idx_api_key_call_logs_key" ON "api_key_call_logs"("key_id", "created_time" DESC)`,
+      );
       // v4.0.3 列探测：v4.0.2 结构（有 content_html 但无 start_at 等）→ 裸 ALTER 补齐
       //（SQLite 无 ADD COLUMN IF NOT EXISTS；探测后仅补缺失列，重复执行零写入）
       const columns = await queryAll<{ name: unknown }>(`PRAGMA table_info(ad_campaigns)`);
       const names = columns.map((column) => String(column.name));
       for (const extra of AD_CAMPAIGNS_UPGRADE_COLUMNS) {
         if (!names.includes(extra.column)) await executeRun(extra.ddl);
+      }
+      // v4.0.5 列探测：api_keys.key_plain（旧库裸 ALTER 补齐，重复执行零写入）
+      const apiKeyColumns = await queryAll<{ name: unknown }>(`PRAGMA table_info(api_keys)`);
+      const apiKeyNames = apiKeyColumns.map((column) => String(column.name));
+      for (const extra of AD_API_KEY_UPGRADE_COLUMNS) {
+        if (!apiKeyNames.includes(extra.column)) await executeRun(extra.ddl);
       }
       // 旧结构重建探测：v4.0.0/4.0.1 的表带 bot_id / content_text，缺 content_html
       if (!names.includes("content_html")) {
@@ -4379,13 +4413,14 @@ export async function insertAdClickLog(campaignId: bigint, url: string): Promise
 // —— v4.0.3 外部发布 API Key（api_keys）CRUD ——
 
 const API_KEY_COLUMNS =
-  "id, name, key_hash, key_prefix, key_suffix, enabled, last_used_at, created_time, updated_time";
+  "id, name, key_hash, key_plain, key_prefix, key_suffix, enabled, last_used_at, created_time, updated_time";
 
 function mapApiKey(row: Record<string, unknown>): ApiKeyRow {
   return {
     id: toBigInt(row.id),
     name: (row.name as string) ?? "",
     keyHash: (row.key_hash as string) ?? "",
+    keyPlain: (row.key_plain as string | null) ?? null,
     keyPrefix: (row.key_prefix as string) ?? "",
     keySuffix: (row.key_suffix as string) ?? "",
     enabled: toBoolean(row.enabled),
@@ -4424,15 +4459,16 @@ export async function getApiKey(id: bigint): Promise<ApiKeyRow | null> {
 export async function createApiKeyRecord(input: {
   name: string;
   keyHash: string;
+  keyPlain: string;
   keyPrefix: string;
   keySuffix: string;
 }): Promise<ApiKeyRow | null> {
   await ensureAdTables();
   const now = dateText(new Date());
   const result = await executeRun(
-    `INSERT INTO api_keys (name, key_hash, key_prefix, key_suffix, enabled, created_time, updated_time)
-     VALUES (?, ?, ?, ?, 1, ?, ?)`,
-    [input.name, input.keyHash, input.keyPrefix, input.keySuffix, now, now],
+    `INSERT INTO api_keys (name, key_hash, key_plain, key_prefix, key_suffix, enabled, created_time, updated_time)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+    [input.name, input.keyHash, input.keyPlain, input.keyPrefix, input.keySuffix, now, now],
   );
   if (result.changes !== 1) return null;
   return getApiKey(BigInt(result.lastInsertRowid));
@@ -4459,4 +4495,116 @@ export async function deleteApiKey(id: bigint): Promise<boolean> {
   await ensureAdTables();
   const result = await executeRun(`DELETE FROM api_keys WHERE id = ?`, [Number(id)]);
   return result.changes > 0;
+}
+
+// —— v4.0.5 API Key 调用统计（api_key_call_logs，外部发布接口每次调用一行） ——
+
+/**
+ * 记录一次外部接口调用（鉴权成功后的所有结果均记录：发布全部成功 success=1，
+ * 其余 —— 参数错误/广告不存在/发布异常/部分目标失败 —— success=0）。
+ */
+export async function recordApiKeyCall(
+  keyId: bigint,
+  input: {
+    success: boolean;
+    statusCode: number;
+    latencyMs: number;
+    ip: string | null;
+    detail: string | null;
+  },
+): Promise<void> {
+  await ensureAdTables();
+  await executeRun(
+    `INSERT INTO api_key_call_logs (key_id, success, status_code, latency_ms, ip, detail, created_time)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      Number(keyId),
+      input.success ? 1 : 0,
+      input.statusCode,
+      input.latencyMs,
+      input.ip,
+      input.detail,
+      dateText(new Date()),
+    ],
+  );
+}
+
+export interface ApiKeyCallStats {
+  keyId: string;
+  total: number;
+  successCount: number;
+  failedCount: number;
+  avgLatencyMs: number | null;
+  lastLatencyMs: number | null;
+  lastIp: string | null;
+  lastCallAt: Date | null;
+}
+
+/** 全部 Key 的调用统计聚合（GROUP BY key_id，管理列表展开区一次取齐） */
+export async function getApiKeyCallStatsMap(): Promise<Map<string, ApiKeyCallStats>> {
+  await ensureAdTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT key_id,
+       COUNT(*) AS total,
+       SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS success_count,
+       SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS failed_count,
+       AVG(latency_ms) AS avg_latency_ms
+     FROM api_key_call_logs GROUP BY key_id`,
+  );
+  const map = new Map<string, ApiKeyCallStats>();
+  for (const row of rows) {
+    map.set(String(row.key_id), {
+      keyId: String(row.key_id),
+      total: Number(row.total ?? 0),
+      successCount: Number(row.success_count ?? 0),
+      failedCount: Number(row.failed_count ?? 0),
+      avgLatencyMs: row.avg_latency_ms === null || row.avg_latency_ms === undefined ? null : Math.round(Number(row.avg_latency_ms)),
+      lastLatencyMs: null,
+      lastIp: null,
+      lastCallAt: null,
+    });
+  }
+  // 最近一次调用的时长/IP/时间（每 key 一条，keys 数量有限）
+  const latest = await queryAll<Record<string, unknown>>(
+    `SELECT l.key_id, l.latency_ms, l.ip, l.created_time
+     FROM api_key_call_logs l
+     JOIN (
+       SELECT key_id, MAX(id) AS max_id FROM api_key_call_logs GROUP BY key_id
+     ) m ON m.key_id = l.key_id AND m.max_id = l.id`,
+  );
+  for (const row of latest) {
+    const stats = map.get(String(row.key_id));
+    if (!stats) continue;
+    stats.lastLatencyMs = row.latency_ms === null || row.latency_ms === undefined ? null : Number(row.latency_ms);
+    stats.lastIp = (row.ip as string | null) ?? null;
+    stats.lastCallAt = toDateOrNull(row.created_time);
+  }
+  return map;
+}
+
+export interface ApiKeyCallLogItem {
+  success: boolean;
+  statusCode: number | null;
+  latencyMs: number | null;
+  ip: string | null;
+  detail: string | null;
+  createdTime: Date;
+}
+
+/** 单个 Key 的最近调用明细（管理列表展开区展示，默认最近 10 条） */
+export async function listRecentApiKeyCalls(keyId: bigint, limit = 10): Promise<ApiKeyCallLogItem[]> {
+  await ensureAdTables();
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT success, status_code, latency_ms, ip, detail, created_time
+     FROM api_key_call_logs WHERE key_id = ? ORDER BY id DESC LIMIT ?`,
+    [Number(keyId), limit],
+  );
+  return rows.map((row) => ({
+    success: toBoolean(row.success),
+    statusCode: row.status_code === null || row.status_code === undefined ? null : Number(row.status_code),
+    latencyMs: row.latency_ms === null || row.latency_ms === undefined ? null : Number(row.latency_ms),
+    ip: (row.ip as string | null) ?? null,
+    detail: (row.detail as string | null) ?? null,
+    createdTime: toDate(row.created_time),
+  }));
 }

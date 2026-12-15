@@ -24,6 +24,19 @@ const workDir = resolve(root, "prisma/snapshots/.v404-migrate-test");
 rmSync(workDir, { recursive: true, force: true });
 mkdirSync(workDir, { recursive: true });
 const testDb = resolve(workDir, "copy.db");
+// 源库为 WAL 模式：只复制主文件会丢失 -wal 中未 checkpoint 的页（含 schema 变更），
+// 导致副本 schema 陈旧、幂等重放断言假失败 —— 复制前先 checkpoint（同 package.mjs）
+for (let attempt = 1; attempt <= 5; attempt += 1) {
+  try {
+    const checkpoint = new DatabaseSync(sourceDb);
+    checkpoint.exec("PRAGMA busy_timeout=3000;");
+    checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    checkpoint.close();
+    break;
+  } catch (error) {
+    if (attempt === 5) throw error;
+  }
+}
 copyFileSync(sourceDb, testDb);
 
 let failures = 0;

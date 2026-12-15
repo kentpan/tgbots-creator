@@ -1,12 +1,12 @@
 {
   "name": "tgbots-creator",
-  "version": "4.0.4",
+  "version": "4.0.5",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -p ${PORT:-3000}",
     "build": "node scripts/prebuild-clean.mjs && next build && node scripts/post-build.mjs",
     "start": "next start",
-    "start:standalone": "NODE_ENV=production node .next/standalone/server.js",
+    "start:standalone": "NODE_ENV=production node --disable-warning=ExperimentalWarning --env-file-if-exists=.env .next/standalone/server.js",
     "lint": "eslint .",
     "db:init": "tsx scripts/db-init.ts",
     "seed:commands": "tsx scripts/seed-builtin-commands.ts",

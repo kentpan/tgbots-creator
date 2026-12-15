@@ -5,7 +5,7 @@
  */
 import { executeRun, getDatabase, queryOne } from "@/database/client";
 import { loadDotEnv } from "@/lib/dotenv";
-import { BUILTIN_COMMANDS } from "./db-init";
+import { BUILTIN_COMMANDS } from "@/database/bootstrap";
 
 loadDotEnv();
 

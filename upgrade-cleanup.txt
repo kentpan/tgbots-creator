@@ -1,0 +1,10 @@
+# upgrade-cleanup.txt —— 解压覆盖升级遗留文件清理清单（v4.0.5 打包时自动生成）
+# 由 scripts/prebuild-clean.mjs 在每次 npm run build 最前读取执行：
+# 清除历史版本遗留、当前版本已不存在的幽灵文件（如旧路由 import 已移除导出导致构建失败）。
+# 本文件随包自动生成，禁止手工编辑；清理范围仅限发布分发文件，绝不涉及数据库/.env/日志。
+
+prisma/sql-upgrade-v4.0.0.sql
+prisma/sql-upgrade-v4.0.1.sql
+prisma/sql-upgrade-v4.0.2.sql
+prisma/sql-upgrade-v4.0.3.sql
+src/app/admin/bots/ad-bot-form-dialog.tsx

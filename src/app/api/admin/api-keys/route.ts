@@ -10,17 +10,19 @@ import { getCurrentAdmin, hasPermission, logOperation } from "@/lib/auth";
 import { createApiKey } from "@/services/api-keys";
 
 /**
- * API Key 管理（v4.0.3，管理后台登录态鉴权）：
+ * API Key 管理（v4.0.3 建立管理后台登录态鉴权；v4.0.5 完整 Key 回传）：
  * - GET    /api/admin/api-keys        列出全部 Key（apikeys:view）
- * - POST   /api/admin/api-keys        创建 Key（apikeys:manage）——完整 Key 仅本次响应返回一次
+ * - POST   /api/admin/api-keys        创建 Key（apikeys:manage）——完整 Key 随库存储，可随时再查看
  * - PATCH  /api/admin/api-keys        启用/停用（apikeys:manage）{ id, enabled }
  * - DELETE /api/admin/api-keys?id=    删除（apikeys:manage）
- * 响应不回传 key_hash（库内哈希仅供鉴权比对，不进浏览器）。
+ * 响应不回传 key_hash（库内哈希仅供鉴权比对，不进浏览器）；
+ * key_plain 仅在有 apikeys:view/manage 权限的登录会话下返回（完整显示 + 复制用）。
  */
 
 interface SafeApiKeyView {
   id: string;
   name: string;
+  keyPlain: string | null;
   keyPrefix: string;
   keySuffix: string;
   enabled: boolean;
@@ -32,6 +34,7 @@ function toSafeView(row: ApiKeyRow): SafeApiKeyView {
   return {
     id: String(row.id),
     name: row.name,
+    keyPlain: row.keyPlain,
     keyPrefix: row.keyPrefix,
     keySuffix: row.keySuffix,
     enabled: row.enabled,

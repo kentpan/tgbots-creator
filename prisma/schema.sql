@@ -502,11 +502,13 @@ CREATE TABLE IF NOT EXISTS "ad_click_logs" (
 );
 CREATE INDEX IF NOT EXISTS "idx_ad_click_logs_campaign" ON "ad_click_logs"("campaign_id", "created_time" DESC);
 
--- v4.0.3 外部发布 API Key：完整 Key 仅创建时返回一次，库内只存 SHA-256 哈希
+-- v4.0.3 外部发布 API Key：鉴权按 SHA-256 哈希比对；v4.0.5 起完整 Key 随 key_plain 存库
+-- （支持管理后台随时完整显示 + 复制；旧版 Key 该列为 NULL）
 CREATE TABLE IF NOT EXISTS "api_keys" (
   "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
   "name" TEXT NOT NULL,
   "key_hash" TEXT NOT NULL,
+  "key_plain" TEXT,
   "key_prefix" TEXT NOT NULL,
   "key_suffix" TEXT NOT NULL,
   "enabled" INTEGER NOT NULL DEFAULT 1,
@@ -515,3 +517,16 @@ CREATE TABLE IF NOT EXISTS "api_keys" (
   "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "idx_api_keys_hash" ON "api_keys"("key_hash");
+
+-- v4.0.5 API Key 调用统计流水：外部发布接口每次调用一行（成败/状态码/响应时长/IP/摘要）
+CREATE TABLE IF NOT EXISTS "api_key_call_logs" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "key_id" INTEGER NOT NULL,
+  "success" INTEGER NOT NULL DEFAULT 0,
+  "status_code" INTEGER,
+  "latency_ms" INTEGER,
+  "ip" TEXT,
+  "detail" TEXT,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_api_key_call_logs_key" ON "api_key_call_logs"("key_id", "created_time" DESC);

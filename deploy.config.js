@@ -17,7 +17,7 @@
 //   - database: 布尔开关, 门控是否执行 D1 数据库操作(建库/建表/推送 schema/绑定注入)。
 //       true  → 启用 D1 全链; false / 省略该字段 → 跳过全部 D1 步骤, 仅部署站点代码。
 //       注意: 本地 SQLite 数据库文件的路径/名称**不在这里配置**, 唯一真源 = .env
-//       的 DATABASE_URI(file:./prisma/bot-groups.db), 本地运行/CI 构建期均从 .env 统一读取
+//       的 DATABASE_URI(file:./prisma/tgbots-creator.db), 本地运行/CI 构建期均从 .env 统一读取
 //       (TGuard 数据层双形态: Node 形态用 node:sqlite 读该文件, Cloudflare 形态用 D1 绑定)。
 //   - d1Name / kvName / r2Name: 可选, 云端资源名称; 留空自动使用 projectName。
 //     启用 database 后 CI 自动: ① 创建/复用 D1 ② 应用幂等 schema(prisma/schema.sql
