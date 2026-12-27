@@ -289,7 +289,7 @@ export function TgProxyPanel({
     }
   }, [adding, addMode, customUrl, config, save, refresh, onNotify]);
 
-  /** 删除条目：若删的是生效条目则同时清空 active_url（传输层回退内置默认代理） */
+  /** 删除条目：若删的是生效条目则同时清空 active_url（未配置地址时传输层明确报错） */
   const removeEntry = useCallback(
     async (entry: ProxyEntry): Promise<void> => {
       const current = config;
@@ -427,7 +427,7 @@ export function TgProxyPanel({
               </div>
               <div className="border-t border-black/[0.06] px-4 py-2 text-[12px] leading-relaxed" style={{ color: IOS_TEXT_SECONDARY }}>
                 {config?.enabled
-                  ? "已开启：所有 api.telegram.org 请求走下方选中的代理（未选中条目时使用内置默认代理）"
+                  ? "已开启：所有 api.telegram.org 请求走下方选中的代理（未选中条目时请配置代理地址）"
                   : "已关闭（直连 api.telegram.org）"}
                 {config?.runtime === "node" ? " · 当前为 node 开发环境" : " · 当前为线上 edge 环境（直连优先，代理作回退通道）"}
               </div>

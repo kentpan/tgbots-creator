@@ -1,9 +1,7 @@
 /**
- * TGAPI申请 机器人配置（v2.1.7）—— grammY 复刻 SpEcHiDe/MyTelegramOrgRoBot。
+ * TGAPI申请 机器人配置（v2.1.7）—— 当前项目 Telegram API 申请机器人。
  *
- * 原项目把全部可调参数放在 config.env（Config 类）+ bot/translation.py（Translation 类）；
- * 本实现把同样的参数收敛为 bots.config JSON 的 tgapi 段，由管理后台「TGAPI申请」页面
- * 创建/配置（对应原项目改 config.env + 重启的流程）。
+ * 全部可调参数收敛为 bots.config JSON 的 tgapi 段，由管理后台「TGAPI申请」页面创建/配置。
  *
  * v2.1.7 变更：
  * - 对话文案只支持中文/英文两套（内置双语文案 + 按用户 language_code 自动识别，
@@ -125,7 +123,7 @@ export const TGAPI_TEXTS_ZH: TgApiBotTexts = {
     "任意阶段发送 /start 可重新开始",
   ].join(""),
   beforeSuccLogin: "已收到验证码，正在提交 my.telegram.org ...",
-  erredPage: "出错了，获取 APP ID 失败。请稍后重试，或发送 /start 重新开始。",
+  erredPage: "⚠️ API 创建未能完成，请稍后重试，或发送 /start 重新开始。",
   invalidCode: "抱歉，输入内容似乎不是有效的 Telegram 网页登录码",
   invalidPhone: "抱歉，输入内容似乎不是有效的手机号",
   invalidPhoneFormat: "📱 手机号格式错误：请输入以 + 开头的国际格式号码（如 +8613800138000）",
@@ -147,10 +145,10 @@ export const TGAPI_TEXTS_ZH: TgApiBotTexts = {
   descriptionSet: "✅ APP 描述已设置为：{{description}}",
   alreadyCreated: "✅ 你的 api_id 和 api_hash 已创建，点击键盘「🗂 我的 API」查看。",
   myApiEmpty: "💎 你还没有创建 API。\n\n点击 🗝 创建API 开始申请。",
-  myApiResult: "📱 号码：{{phone}}\n🆔 api_id：{{api_id}}\n🔑 api_hash：{{api_hash}}",
+  myApiResult: "🎉 API 创建成功！\n📞 号码：{{phone}}\n🆔 api_id：{{api_id}}\n🔑 api_hash：{{api_hash}}",
   contactAtMenu: "📱 请先点击键盘「🗝 创建 API」，机器人会向你请求手机号授权。",
   loginRejected:
-    "❌ 登录被拒绝：{{error}}\n\n请重新点击「🗝 创建 API」再试，或发送 /start 返回主键盘。",
+    "⚠️ 登录未能完成，请检查验证码后重新点击「🗝 创建 API」，或发送 /start 返回主键盘。",
   shareContactLabel: "📱 共享我的手机号",
   cancelLabel: "❌ 取消",
 };
@@ -178,7 +176,7 @@ export const TGAPI_TEXTS_EN: TgApiBotTexts = {
   ].join(""),
   beforeSuccLogin: "Code received. Submitting to my.telegram.org ...",
   erredPage:
-    "Something went wrong. Failed to get the APP ID. Please try again later, or send /start to restart.",
+    "⚠️ API creation could not be completed. Please try again later, or send /start to restart.",
   invalidCode:
     "sorry, but the input does not seem to be a valid Telegram Web-Login code",
   invalidPhone:
@@ -209,11 +207,11 @@ export const TGAPI_TEXTS_EN: TgApiBotTexts = {
   alreadyCreated:
     "✅ Your api_id and api_hash have already been created. Tap 🗂 My API on the keyboard to view them.",
   myApiEmpty: "💎 You haven't created an API yet.\n\nTap 🗝 Create API to start.",
-  myApiResult: "📱 Number: {{phone}}\n🆔 api_id: {{api_id}}\n🔑 api_hash: {{api_hash}}",
+  myApiResult: "🎉 API created successfully!\n📞 Number: {{phone}}\n🆔 api_id: {{api_id}}\n🔑 api_hash: {{api_hash}}",
   contactAtMenu:
     "📱 Please tap 🗝 Create API first; the bot will request your phone number there.",
   loginRejected:
-    "❌ Login rejected: {{error}}\n\nTap 🗝 Create API to retry, or send /start for the main menu.",
+    "⚠️ Login could not be completed. Check the code and tap 🗝 Create API to retry, or send /start for the main menu.",
   shareContactLabel: "📱 Share my phone number",
   cancelLabel: "❌ Cancel",
 };
@@ -236,10 +234,10 @@ export interface TgApiSystemTexts {
   starsInvoiceHint: (amount: string) => string;
   starsInvoicePending: string;
   sessionLost: string;
-  requestLoginCodeFail: (error: string) => string;
-  /** 连续申请/验证码请求过多触发 my.telegram.org 24h 风控时的唯一文案 */
+  requestLoginCodeFail: () => string;
+  /** 请求过多触发 my.telegram.org 24h 风控时的唯一文案 */
   requestCodeRejected24h: string;
-  pipelineFail: (error: string) => string;
+  pipelineFail: () => string;
   /** 语言切换按钮（v2.1.14 起 /language 指令已移除）点击后的切换确认文案 */
   languageHelp: (current: string) => string;
   titleInvalid: string;
@@ -261,10 +259,10 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
     starsInvoicePending:
       "请先完成星星解锁：点击支付发票中的「支付」按钮；发送 /start 可重新获取发票。",
     sessionLost: "会话状态已丢失，请重新发送手机号（或发送 /start 重新开始）。",
-    requestLoginCodeFail: (error) =>
-      `请求登录码失败：${error}\n\n请重新发送手机号（国际格式，如 +8613800138000）。`,
-    requestCodeRejected24h: "⚠️ my.telegram.org拒绝了验证码请求，请等待24h后再申请！",
-    pipelineFail: (error) => `处理失败：${error}`,
+    requestLoginCodeFail: () =>
+      "⚠️ 登录码请求未能完成，请检查手机号后稍后重试，或发送 /start 重新开始。",
+    requestCodeRejected24h: "⌛ 由于请求过多，my.telegram.org 已暂时限制该号码。限制针对号码本身，重复尝试无效，请大约一天后再试。",
+    pipelineFail: () => "⚠️ 申请处理未能完成，请稍后重试，或发送 /start 重新开始。",
     languageHelp: (current) =>
       `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
     titleInvalid: "APP 名称不合法：请输入 1-32 个字符。",
@@ -290,11 +288,12 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
       "Please finish the Stars unlock first: tap \"Pay\" on the payment invoice above; send /start to get a new invoice.",
     sessionLost:
       "The conversation state was lost. Please send your phone number again (or send /start to restart).",
-    requestLoginCodeFail: (error) =>
-      `Failed to request the login code: ${error}\n\nPlease send your phone number again (international format, e.g. +14155552671).`,
+    requestLoginCodeFail: () =>
+      "⚠️ The login code request could not be completed. Check your phone number and try again later, or send /start to restart.",
     requestCodeRejected24h:
-      "⚠️ my.telegram.org rejected the verification code request. Please wait 24h before applying again!",
-    pipelineFail: (error) => `Processing failed: ${error}`,
+      "⌛ Too many requests: my.telegram.org has temporarily limited this phone number. The limit applies to the number itself — retrying will not help. Please try again in about a day.",
+    pipelineFail: () =>
+      "⚠️ The application could not be completed. Please try again later, or send /start to restart.",
     languageHelp: (current) =>
       `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
     titleInvalid:
@@ -359,8 +358,8 @@ export function tgApiInterfaceMode(cfg: Pick<TgApiBotConfig, "interfaceMode" | "
 }
 
 /**
- * 默认 APP 创建参数（v2.1.10 起全部换为中性默认值：不再携带原项目作者
- * UseTGxBot/SpEcHlDe 的推广链接与署名；footerText 默认空 = 结果消息不附加署名）。
+ * 默认 APP 创建参数（全部中性默认值，不携带任何第三方推广链接与署名；
+ * footerText 默认空 = 结果消息不附加署名）。
  */
 export const TGAPI_DEFAULT_APP: {
   appTitle: string;
@@ -422,7 +421,7 @@ export const TGAPI_TEXT_FIELD_KEYS = [
   { name: "myApiEmpty", label: "尚未创建提示（我的API）" },
   { name: "myApiResult", label: "我的API 结果（{{phone}}/{{api_id}}/{{api_hash}}）" },
   { name: "contactAtMenu", label: "主菜单层收到联系人提示" },
-  { name: "loginRejected", label: "登录被拒提示（{{error}}）" },
+  { name: "loginRejected", label: "登录未完成提示" },
   { name: "shareContactLabel", label: "授权共享手机号按钮文案" },
   { name: "cancelLabel", label: "取消按钮文案" },
 ] as const;

@@ -656,7 +656,7 @@ const TGAPI_CUSTOM_COMMANDS: { name: string; description: string; intro: string;
     name: "platform",
     description: "设置 APP 平台",
     intro:
-      "创建 APP 时会从以下平台中随机选择一个提交（与原版 MyTelegramOrgRoBot 一致）：" +
+      "创建 APP 时会从以下平台中随机选择一个提交：" +
       "Android / iOS / Windows Phone / BlackBerry / Desktop / Web / Ubiquitous / Other。" +
       "如需调整可选平台，请联系管理员在「TGAPI申请」后台配置 APP_PLATFORM。",
     sort: 2,

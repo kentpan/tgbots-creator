@@ -713,7 +713,6 @@ export interface BotSessionData {
    * TGAPI申请 对话流状态（v2.2.2）：phone=等待手机号 → code=等待 Telegram 登录码；
    * prefTitle/prefDesc=设置Title/设置Description 按钮触发的偏好收集
    * （只记录偏好不进入创建流程；v2.2.2 起 title/desc 状态与 askAppDetails 已移除）。
-   * 对应原 MyTelegramOrgRoBot 的 ConversationHandler 状态机与 GLOBAL_USERS_DICTIONARY；
    * APP 名称/描述用键盘预配置（tgapiPrefTitle/tgapiPrefDesc）或管理端默认值。
    */
   tgapi?: {

@@ -3,7 +3,6 @@ import { getCurrentAdmin, hasPermission, logOperation } from "@/lib/auth";
 import { headers } from "next/headers";
 import { getAppSetting, setAppSetting } from "@/database/operations";
 import {
-  DEFAULT_TELEGRAM_PROXY_URL,
   invalidateTelegramProxyConfig,
   TELEGRAM_PROXY_SETTING_KEYS,
 } from "@/lib/telegram/transport";
@@ -105,12 +104,6 @@ export async function GET(): Promise<NextResponse> {
     ];
   }
 
-  // v2.0.16：代理已开启但未选中任何条目（active_url 为空）时，传输层回退到内置默认代理。
-  // 面板展示与真实行为保持一致：把地址等于内置默认代理的条目标为生效（打上 ✓）。
-  const effectiveActiveUrl =
-    activeUrl ||
-    (enabled ? entries.find((entry) => entry.url === DEFAULT_TELEGRAM_PROXY_URL)?.url ?? DEFAULT_TELEGRAM_PROXY_URL : "");
-
   return NextResponse.json({
     ok: true,
     data: {
@@ -118,7 +111,7 @@ export async function GET(): Promise<NextResponse> {
       enabled,
       // v2.0.16：用于通话默认关闭（仅作为 APP 样式还原偏好项，未设置时不再默认开启）
       for_calls: forCallsRaw === "true",
-      active_url: effectiveActiveUrl,
+      active_url: activeUrl,
       entries,
       edge_base_url: edgeBaseRaw?.trim() ?? "",
     },

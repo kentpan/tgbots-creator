@@ -4,7 +4,7 @@ import { getDatabaseInfo } from "@/database/client";
 import { getKv, getStorage } from "@/database/bindings";
 import { getCachedAppSettings, listBots } from "@/database/operations";
 import { requirePermission } from "@/lib/auth";
-import { DEFAULT_TELEGRAM_PROXY_URL, proxyEnvGateEnabled, TELEGRAM_PROXY_SETTING_KEYS } from "@/lib/telegram/transport";
+import { proxyEnvGateEnabled, TELEGRAM_PROXY_SETTING_KEYS } from "@/lib/telegram/transport";
 import {
   isEdgeRuntime,
   normalizeGlobalTransport,
@@ -240,11 +240,11 @@ export default async function SettingsPage({
                 id={TELEGRAM_PROXY_SETTING_KEYS.url}
                 name={TELEGRAM_PROXY_SETTING_KEYS.url}
                 type="text"
-                defaultValue={stored[TELEGRAM_PROXY_SETTING_KEYS.url] ?? DEFAULT_TELEGRAM_PROXY_URL}
-                placeholder="https://user:pass@proxy.example.com/p/"
+                defaultValue={stored[TELEGRAM_PROXY_SETTING_KEYS.url] ?? ""}
+                placeholder="http://user:pass@us-phl01.altare.global:25392"
                 className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm"
               />
-              <p className="text-sm text-muted-foreground">URL 前缀式转发地址；留空时回退内置默认代理</p>
+              <p className="text-sm text-muted-foreground">根地址走标准 HTTP CONNECT 正向代理; 带路径时走 URL 前缀转发。留空不内置任何默认代理</p>
             </div>
             <div className="space-y-1">
               <label htmlFor={TELEGRAM_PROXY_SETTING_KEYS.headerName} className="block text-sm font-medium">
@@ -273,7 +273,7 @@ export default async function SettingsPage({
                 className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm"
               />
               <p className="text-sm text-muted-foreground">
-                默认 Bearer 前缀（如 Bearer abc123）；留空时使用代理地址内嵌凭据（Basic）
+                网关鉴权：URL 前缀式代理填 Bearer 前缀 + APIKey；标准 CONNECT 代理留空用 URL 内嵌 Basic 账密，或填 Bearer + APIKEY（代理端与 /api/tg/* 共用同一把 APIKEY 时可用）
               </p>
             </div>
           </div>

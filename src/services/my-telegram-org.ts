@@ -1,9 +1,8 @@
 /**
  * my.telegram.org 抓取客户端（v2.1.6）——
- * 原样移植 SpEcHiDe/MyTelegramOrgRoBot 的 bot/helper_funcs/my_telegram_org/ 四个步骤
- * （step_one.py → step_four.py），Python aiohttp/BeautifulSoup 改写为 Node fetch + 正则解析。
+ * 当前项目直连模式四步实现，Node fetch + 正则解析。
  *
- * 四步流程（与原项目逐字对应）：
+ * 四步流程：
  * 1. POST /auth/send_password {phone}            → JSON {random_hash}（step_one.request_tg_code_get_random_hash）
  * 2. POST /auth/login {phone,random_hash,password} → 文本 "true" + Set-Cookie stel_token
  *                                                   （step_two.login_step_get_stel_cookie）
@@ -50,7 +49,7 @@ const REQUEST_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 TGuardTGApiBot/2.1.8";
 
 /** step_one.request_tg_code_get_random_hash：请求发送 Telegram 登录码，返回 random_hash
- *  与 tgapi-proxy-toolkit worker.js 一致：先 warm GET /auth/login?to=/apps 建立 stel_ss 会话 cookie，
+ *  与 telegram-api-toolkit py 面板一致：先 warm GET /auth/login?to=/apps 建立 stel_ss 会话 cookie，
  *  再 POST /auth/send_password（携带 stel_ss），避免裸请求被 my.telegram.org 风控拦截。 */
 export async function requestTgCodeGetRandomHash(inputPhone: string): Promise<string> {
   const startedAt = Date.now();
@@ -58,7 +57,7 @@ export async function requestTgCodeGetRandomHash(inputPhone: string): Promise<st
   let statusCode: number | null = null;
   let responseText = "";
   try {
-    // warm GET：建立匿名会话（stel_ss cookie），与 worker.js send-code 第一步一致
+    // warm GET：建立匿名会话（stel_ss cookie），与 py 面板 send-code 第一步一致
     let sessionCookie = "";
     try {
       const warmResp = await fetch(`${MY_TELEGRAM_ORG_ORIGIN}/auth/login?to=/apps`, {
@@ -412,7 +411,7 @@ function extractTaggedFragments(html: string, tag: string, className: string): s
  * HTTP 400 {"text":"Too many attempts. Please try again later.","field":false}
  * —— "field":false 表示非表单字段校验错误，与传参合法性无关
  * （字段校验错误形如 {"text":"ERROR_SHORTNAME_...","field":"shortname"}）。
- * 传参已与 MyTelegramOrgRoBot step_four.py 逐字段对照一致。
+ * 传参已与 my.telegram.org /apps/create 表单字段逐项对照一致。
  */
 export function describeTgOrgCreateError(apiText: string): string {
   let text = apiText.trim();

@@ -14,10 +14,10 @@
  *
  * apiRoot 恒为上游 Bot API 地址（TELEGRAM_API_ROOT 可覆盖，默认 https://api.telegram.org）。
  * Node 环境访问 api.telegram.org 不通时的代理方案在本层实现（telegramProxyFetch）：
- * - 拦截发往上游 Bot API 的请求，改写为「<代理前缀><上游 origin>/bot<token>/<method>」
- *   并注入 Basic 鉴权头（代理地址中的 userinfo；undici 禁止 URL 内嵌凭据，必须走请求头）
+ * - 拦截发往上游 Bot API 的请求：代理地址为根路径时走标准 HTTP CONNECT 正向代理
+ *   （undici ProxyAgent，鉴权仅发往代理，不透传给 Telegram）；带路径时走旧式 URL 前缀转发
  * - 代理开关/地址存于管理后台系统设置（telegram.proxy_enabled / telegram.proxy_url），
- *   Node 环境默认开启内置代理；15s 内存缓存，保存设置立即失效 —— 无需重启
+ *   不内置任何默认代理地址；15s 内存缓存，保存设置立即失效 —— 无需重启
  * - 代理请求网络层失败（超时/断网）自动用新连接重试一次，仍失败回退直连；
  *   直连连续 2 次失败（网络不可达环境）后熔断 10 分钟，期间不再白等直连超时
  *   （v1.2.0：实测沙箱直连 api.telegram.org 被墙，原实现每次失败路径多等 8s）
@@ -65,13 +65,11 @@
  *   覆盖遗漏的裸 fetch 调用；instrumentation 启动时装载）
  */
 import type { ApiClientOptions } from "grammy";
+import { ProxyAgent } from "undici";
 
 import { logApi, serializeLogRequestBody } from "@/lib/api-log";
 
 const DEFAULT_API_ROOT = "https://api.telegram.org";
-
-/** 默认代理前缀（Node 环境默认开启）：URL 前缀式转发，内含 Basic 鉴权用户名/密码 */
-export const DEFAULT_TELEGRAM_PROXY_URL = "https://ayue222:12345678@kent.ccwu.cc/p/";
 
 /** Telegram 代理相关系统设置键（管理后台「系统设置」可改） */
 export const TELEGRAM_PROXY_SETTING_KEYS = {
@@ -145,7 +143,7 @@ function proxyState(): TelegramProxyState {
     // 默认：Node 环境开启代理并使用内置代理地址
     globalForTransport.tguardTelegramProxy = {
       enabled: false, // v2.2.5：真实开关由 ensureTelegramProxyConfig 按 .env + 系统设置双重门禁判定
-      url: DEFAULT_TELEGRAM_PROXY_URL,
+      url: "",
       headerName: "Authorization",
       apikey: "",
       entries: [],
@@ -211,9 +209,9 @@ export async function ensureTelegramProxyConfig(): Promise<void> {
         current.configUrlSeen = selectedUrl;
         current.proxyCursor = 0;
       }
-      current.url = selectedUrl || DEFAULT_TELEGRAM_PROXY_URL;
-    } catch {
-      // 读取失败保持现状
+      current.url = selectedUrl || "";
+    } catch (error) {
+      console.error("[telegram-proxy] 读取全局代理配置失败:", error);
     } finally {
       current.loadedAt = Date.now();
       proxyRefreshInFlight = null;
@@ -222,19 +220,20 @@ export async function ensureTelegramProxyConfig(): Promise<void> {
   return proxyRefreshInFlight;
 }
 
+/** 标准正向代理(HTTP CONNECT)的 dispatcher 缓存，按代理地址+鉴权配置键隔离 */
+const connectAgents = new Map<string, ProxyAgent>();
+
 /** 保存系统设置后调用：立即失效缓存，下一次 Telegram 请求即读取新配置 */
 export function invalidateTelegramProxyConfig(): void {
   proxyState().loadedAt = 0;
+  for (const agent of connectAgents.values()) void agent.close();
+  connectAgents.clear();
 }
 
-/**
- * v2.0.16：代理开启但未选中任何条目（url 为空）时回退到内置默认代理 ——
- * 与代理面板语义一致（已开启 = 所有 api.telegram.org 请求走代理），
- * 绝不静默直连（沙盒/被墙环境直连只会白等超时）。只有显式关闭开关才直连。
- */
+/** 代理开启但未配置地址时返回 null（由候选链显式报错，绝不静默直连） */
 function effectiveProxyUrl(config: TelegramProxyState): string | null {
   if (!config.enabled) return null;
-  return config.url.trim() || DEFAULT_TELEGRAM_PROXY_URL;
+  return config.url.trim() || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +273,7 @@ function proxyLabelOf(url: string): string {
   }
 }
 
-/** 代理回退链：选中条目最优先 → 其余条目 → （全空时）内置默认代理 */
+/** 代理回退链：选中条目最优先 → 其余条目 → （全空时）明确报错，不内置默认代理 */
 function orderedProxyCandidates(config: TelegramProxyState): ProxyCandidate[] {
   if (!config.enabled) return [];
   const list: ProxyCandidate[] = [];
@@ -286,7 +285,6 @@ function orderedProxyCandidates(config: TelegramProxyState): ProxyCandidate[] {
   };
   push(config.url);
   for (const entry of config.entries) push(entry.url, entry.label);
-  if (list.length === 0) push(DEFAULT_TELEGRAM_PROXY_URL, "内置默认代理");
   return list;
 }
 
@@ -356,6 +354,33 @@ export function splitProxyAuth(prefix: string): { cleanPrefix: string; authHeade
   } catch {
     return null;
   }
+}
+
+/** 标准正向代理地址(根路径)走 CONNECT 隧道; 带路径的视为旧式 URL 前缀转发网关 */
+function isForwardProxyUrl(prefix: string): boolean {
+  try {
+    const u = new URL(prefix);
+    return (u.protocol === "http:" || u.protocol === "https:") && (u.pathname === "/" || u.pathname === "");
+  } catch {
+    return false;
+  }
+}
+
+/** 构造标准 CONNECT 代理 dispatcher; 鉴权只发给代理本身, 不透传给 Telegram 上游 */
+function getConnectDispatcher(parts: { cleanPrefix: string; authHeader: string | null }): ProxyAgent {
+  const config = proxyState();
+  const key = `${parts.cleanPrefix}|${config.headerName}|${config.apikey}`;
+  const cached = connectAgents.get(key);
+  if (cached) return cached;
+  const opts: ProxyAgent.Options = { uri: parts.cleanPrefix };
+  if (config.apikey.trim()) {
+    opts.headers = { "proxy-authorization": `${config.headerName || "Authorization"}: ${config.apikey}`.trim() };
+  } else if (parts.authHeader) {
+    opts.token = parts.authHeader;
+  }
+  const agent = new ProxyAgent(opts);
+  connectAgents.set(key, agent);
+  return agent;
 }
 
 /** 是否发往上游 Bot API 的请求（/bot<token>/<method> 或 /file/bot<token>/...） */
@@ -764,6 +789,9 @@ async function nodeUpstreamTelegramFetch(
     // 直连出站与「直连回退」同款分级超时（长轮询 20s / 其余 8s），调用方 signal 照常联动。
     const candidates = orderedProxyCandidates(config);
     if (candidates.length === 0) {
+      if (config.enabled) {
+        throw new Error("已启用全局代理但未配置代理地址，请在系统设置中填写代理 URL");
+      }
       if (aborted) return underlying()(input as Request, init);
       const directTimeoutMs = isLongPoll ? 20000 : 8000;
       const directController = new AbortController();
@@ -813,6 +841,7 @@ async function nodeUpstreamTelegramFetch(
       finalUrl: string,
       authHeaders: Record<string, string>,
       allowRetry: boolean,
+      dispatcher?: ProxyAgent,
     ): Promise<Response> => {
       const attemptOnce = async (): Promise<Response> => {
         // 单次尝试超时 + 调用方 signal 合并（任一触发即中止）
@@ -842,7 +871,7 @@ async function nodeUpstreamTelegramFetch(
             }
             const reqMethod = init?.method ?? req.method;
             const body = init?.body ?? (reqMethod !== "GET" && reqMethod !== "HEAD" ? req.body : undefined);
-            return await underlying()(finalUrl, {
+            const fetchInit: RequestInit & { dispatcher?: ProxyAgent } = {
               method: reqMethod,
               headers: initHeaders,
               body,
@@ -851,18 +880,22 @@ async function nodeUpstreamTelegramFetch(
               // （404 页/挑战页），跟随只会把垃圾响应丢给 grammY 解析崩溃
               redirect: "manual" as const,
               ...(body && typeof body !== "string" ? { duplex: "half" as const } : {}),
-            });
+              ...(dispatcher ? { dispatcher } : {}),
+            };
+            return await underlying()(finalUrl, fetchInit);
           }
           const headers = new Headers(init?.headers ?? undefined);
           for (const [headerName, headerValue] of Object.entries(authHeaders)) {
             headers.set(headerName, headerValue);
           }
-          return await underlying()(finalUrl, {
+          const fetchInit: RequestInit & { dispatcher?: ProxyAgent } = {
             ...(init ?? {}),
             headers,
             signal: attemptController.signal,
             redirect: "manual", // 同上：不跟随代理站 308
-          });
+            ...(dispatcher ? { dispatcher } : {}),
+          };
+          return await underlying()(finalUrl, fetchInit);
         } finally {
           clearTimeout(attemptTimer);
         }
@@ -892,10 +925,18 @@ async function nodeUpstreamTelegramFetch(
         );
         continue;
       }
-      const finalUrl =
-        applyProxyPrefix(parts.cleanPrefix, telegramUpstreamRoot()) + target.pathname + target.search;
+      const isForward = isForwardProxyUrl(parts.cleanPrefix);
+      const finalUrl = isForward
+        ? target.href
+        : applyProxyPrefix(parts.cleanPrefix, telegramUpstreamRoot()) + target.pathname + target.search;
+      const dispatcher = isForward ? getConnectDispatcher(parts) : undefined;
       try {
-        const response = await callViaProxy(finalUrl, proxyAuthHeaders(parts), offset === 0);
+        const response = await callViaProxy(
+          finalUrl,
+          isForward ? {} : proxyAuthHeaders(parts),
+          offset === 0,
+          dispatcher,
+        );
         // v2.1.0 响应可用性校验：3xx 重定向页 / HTML 错误页视为该条目失败
         // （上游 Bot API /bot 调用恒返回 JSON；部署站旧版无 tg-proxy 路由时会
         // 308→404 HTML —— 不能把这种「成功」响应丢给 grammY 解析）

@@ -148,7 +148,7 @@ export function useDesignerSimChat({
         if (flow.created) {
           simRef.current?.appendMessage("dm", {
             from: "bot",
-            text: "✅ 你的 api_id 和 api_hash 已创建，点击「🗂 我的 API」按钮查看。",
+            text: `🎉 API 创建成功！\n📞 号码：${flow.created.phone}\n🆔 api_id：${flow.created.apiId}\n🔑 api_hash：${flow.created.apiHash}`,
           });
           return;
         }
@@ -186,8 +186,8 @@ export function useDesignerSimChat({
         const successText =
           slotText(action.tgapi_success) ||
           (simLang === "zh"
-            ? `📱 号码：${vars.phone}\n🆔 api_id：${vars.api_id}\n🔑 api_hash：${vars.api_hash}`
-            : `📱 Number: ${vars.phone}\n🆔 api_id: ${vars.api_id}\n🔑 api_hash: ${vars.api_hash}`);
+            ? `🎉 API 创建成功！\n📞 号码：${vars.phone}\n🆔 api_id：${vars.api_id}\n🔑 api_hash：${vars.api_hash}`
+            : `🎉 API created successfully!\n📞 Number: ${vars.phone}\n🆔 api_id: ${vars.api_id}\n🔑 api_hash: ${vars.api_hash}`);
         simRef.current?.appendMessage("dm", { from: "bot", text: renderMenuTemplate(successText, vars) });
         return;
       }

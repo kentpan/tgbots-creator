@@ -15,6 +15,7 @@ import {
   proxyVerifyCode,
   proxyGetApp,
   proxyCreateApp,
+  type TgapiAlreadyApplied,
 } from "@/services/tgapi-proxy";
 import { normalizeTgLoginCodeForUse } from "@/services/tgapi-flow-text";
 
@@ -53,12 +54,19 @@ function asScrapeResult(data: {
 /** 按当前全局配置选择直连或代理；代理开启但无效时明确失败，绝不静默直连。 */
 export async function sendTgApiLoginCode(
   phone: string,
-): Promise<{ randomHash: string; transport: TgApiFlowTransport }> {
+): Promise<{ randomHash: string; transport: TgApiFlowTransport; alreadyApplied?: TgapiAlreadyApplied }> {
   const config = await getTgapiProxyConfig();
   if (!config.enabled) {
     return { randomHash: await requestTgCodeGetRandomHash(phone), transport: { mode: "direct" } };
   }
   const result = await proxySendCode(phone);
+  if (result.kind === "already_applied") {
+    return {
+      randomHash: "",
+      transport: { mode: "proxy", stelToken: null, cookies: {} },
+      alreadyApplied: result.alreadyApplied,
+    };
+  }
   return {
     randomHash: result.randomHash,
     transport: { mode: "proxy", stelToken: null, cookies: result.cookies },
@@ -111,6 +119,7 @@ export async function getTgApiApp(
 /** 创建应用；代理返回的凭据来自代理端对 my.telegram.org /apps/create 的真实响应。 */
 export async function createTgApiApp(
   input: {
+    phone: string;
     stelToken: string;
     tgAppHash: string;
     appTitle: string;
@@ -124,6 +133,7 @@ export async function createTgApiApp(
   if (transport.mode === "proxy") {
     if (!transport.stelToken) throw new Error("TGAPI代理会话缺少 stel_token，请重新申请登录码");
     const created = await proxyCreateApp({
+      phone: input.phone,
       stelToken: transport.stelToken,
       cookies: transport.cookies,
       formHash: input.tgAppHash,

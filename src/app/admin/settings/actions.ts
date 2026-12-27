@@ -72,7 +72,7 @@ export async function saveProxySettingsAction(formData: FormData): Promise<void>
     isEdgeRuntime() || proxyEnvGateEnabled() ? (proxyEnabled === "true" ? "已生效" : "已关闭") : "未生效（.env PROXY_ENABLED≠true）";
   await logOperation(admin, {
     action: "更新全局代理配置",
-    detail: `enabled=${proxyEnabled}，url=${proxyUrl || "（空→内置默认代理）"}，header=${headerName || "Authorization"}，组合状态=${effective}`,
+    detail: `enabled=${proxyEnabled}，url=${proxyUrl || "（空，未配置代理地址）"}，header=${headerName || "Authorization"}，组合状态=${effective}`,
     headers: requestHeaders,
   });
   revalidatePath("/admin/settings");

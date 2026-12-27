@@ -66,7 +66,7 @@ import {
  * TGAPI申请 机器人（v2.1.10）—— my.telegram.org APP 申请对话流程 +
  * 按钮驱动交互（参照 My-Telegram-Api-Bot 交互形态重做门禁体验）。
  *
- * 申请状态机（原 SpEcHiDe/MyTelegramOrgRoBot ConversationHandler 1:1 移植）：
+ * 申请状态机（当前项目对话流程实现）：
  * 手机号 ──▶ POST /auth/send_password → random_hash（会话落库）
  *         ──▶ AFTER_RECVD_CODE_TEXT（等待 Telegram 登录码）
  * 登录码 ──▶ POST /auth/login → stel_token Cookie ──▶ GET /apps 抓取
@@ -82,8 +82,8 @@ import {
  * 可选择的用内嵌按钮列出；指令只在「⌨️ 指令菜单」弹窗勾选后才注册响应）。
  * 群组 /start@本机器人 同样响应欢迎消息（群内授权引导私聊完成）。
  *
- * v2.1.10 文案与默认值全面中性化：不再携带原项目作者 SpEcHlDe/UseTGxBot
- * 的推广链接、自建部署宣传与署名（历史配置中的旧垃圾常量读取时自动迁移）。
+ * v2.1.10 文案与默认值全面中性化：不携带任何第三方推广链接、部署宣传与署名
+ *（历史配置中的旧垃圾常量读取时自动迁移）。
  *
  * 历史变更（保留语义）：
  * - v2.1.7：中英文双语 + /language 切换；申请人自定义 APP（askAppDetails）；
@@ -734,6 +734,26 @@ export async function registerTgApiHandlers(
     }
     try {
       const sent = await sendTgApiLoginCode(phone);
+      if (sent.alreadyApplied) {
+        const a = sent.alreadyApplied;
+        await saveTgApiBotUser({
+          botId,
+          userId: BigInt(from.id),
+          appPhone: a.phone,
+          appId: a.apiId,
+          appHash: a.apiHash,
+        });
+        await ctx.reply(buildAppResultHTML(a.phone, {
+          appId: a.apiId,
+          apiHash: a.apiHash,
+          testConfiguration: { ip: "", dc: "" },
+          productionConfiguration: { ip: "", dc: "" },
+        }), { parse_mode: "HTML" });
+        console.log(
+          `TGAPI bot #${botId} already applied credentials delivered: user ${from.id} phone=${phone.slice(0, 6)}****`,
+        );
+        return;
+      }
       ctx.session.tgapi = {
         ...ctx.session.tgapi,
         state: "code",
@@ -757,9 +777,7 @@ export async function registerTgApiHandlers(
         return;
       }
       await ctx.reply(
-        kind === "rate-limited"
-          ? sys.requestCodeRejected24h
-          : sys.requestLoginCodeFail(briefError(error)),
+        kind === "rate-limited" ? sys.requestCodeRejected24h : sys.requestLoginCodeFail(),
       );
     }
   }
@@ -847,6 +865,7 @@ export async function registerTgApiHandlers(
       if (scraped && !scraped.ok && scraped.appHash) {
         try {
           const created = await createTgApiApp({
+            phone: flow.phone,
             stelToken: login.cookie,
             tgAppHash: scraped.appHash,
             appTitle: effectiveTitle,

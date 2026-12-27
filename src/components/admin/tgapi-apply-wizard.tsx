@@ -30,10 +30,7 @@ import { TGAPI_PLATFORM_LABELS, TGAPI_PLATFORM_VALUES } from "@/services/menu-co
 interface TgapiProxyConfig {
   enabled: boolean;
   proxyUrl: string;
-  authType: "bearer" | "basic";
   bearerKey: string;
-  basicUser: string;
-  basicPass: string;
 }
 
 interface ApplyResponse {
@@ -181,8 +178,7 @@ export function TgApiApplyWizard({
   // TGAPI代理配置(可折叠面板)
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyCfg, setProxyCfg] = useState<TgapiProxyConfig>({
-    enabled: false, proxyUrl: "", authType: "bearer",
-    bearerKey: "", basicUser: "", basicPass: "",
+    enabled: false, proxyUrl: "", bearerKey: "",
   });
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyMsg, setProxyMsg] = useState<string | null>(null);
@@ -258,6 +254,12 @@ export function TgApiApplyWizard({
       const res = await callApply({ action: "send_code", phone });
       if (!res.ok) {
         setError(res.error ?? "发送验证码失败");
+        return;
+      }
+      if (res.data?.status === "existing" && res.data.app) {
+        setResultApp(res.data.app);
+        setResultCreated(false);
+        setStep(4);
         return;
       }
       setSessionId(res.data?.session_id ?? null);
@@ -372,17 +374,17 @@ export function TgApiApplyWizard({
             <button
               type="button"
               onClick={() => setProxyOpen((v) => !v)}
-              className="flex w-full items-center justify-between px-3 py-2 text-left text-sm font-medium text-slate-700"
+              className="flex w-full items-center justify-between px-3 py-2 text-left font-medium text-slate-700"
             >
               <span>TGAPI代理 {proxyCfg.enabled ? "(已启用)" : ""}</span>
-              <span className="text-xs text-slate-400">{proxyOpen ? "收起 ▲" : "展开 ▼"}</span>
+              <span className="text-slate-400">{proxyOpen ? "收起 ▲" : "展开 ▼"}</span>
             </button>
             {proxyOpen ? (
               <div className="space-y-3 border-t border-slate-200 px-3 py-3">
-                <p className="text-xs text-muted-foreground">
-                  将 my.telegram.org 四步申请请求转发到 tgapi-proxy-toolkit，再由代理端访问 my.telegram.org。必须填写兼容接口服务的 HTTPS 根地址（需实现 /api/send-code、/api/verify-code、/api/get-app、/api/create-app）；普通 HTTP/SOCKS 代理 IP:端口不能直接使用。代理端会接触手机号、登录码和登录会话，只能配置自己控制且可信的服务。
+                <p className="text-muted-foreground">
+                  将 my.telegram.org 四步申请请求转发到 telegram-api-toolkit 面板（/api/tg/send-code、/api/tg/verify-code、/api/tg/get-app、/api/tg/create-app）。填写面板根地址（含端口，如 http://us-phl01.altare.global:25392）；普通 HTTP/SOCKS 代理 IP:端口不能直接使用。代理端会接触手机号、登录码和登录会话，只能配置自己控制且可信的服务。
                 </p>
-                <label className="flex items-center gap-2 text-sm">
+                <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
                     checked={proxyCfg.enabled}
@@ -391,72 +393,35 @@ export function TgApiApplyWizard({
                   启用 TGAPI代理
                 </label>
                 <div className="space-y-1">
-                  <label className={labelClass}>代理地址(tgapi-proxy-toolkit 部署 URL)</label>
+                  <label className={labelClass}>代理地址(面板部署 URL)</label>
                   <input
                     className={inputClass}
                     value={proxyCfg.proxyUrl}
                     onChange={(e) => setProxyCfg({ ...proxyCfg, proxyUrl: e.target.value })}
-                    placeholder="https://your-tgapi-proxy.workers.dev"
+                    placeholder="http://us-phl01.altare.global:25392"
                     autoComplete="off"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className={labelClass}>鉴权方式</label>
-                  <select
+                  <label className={labelClass}>APIKEY(在面板 TG 页创建)</label>
+                  <input
                     className={inputClass}
-                    value={proxyCfg.authType}
-                    onChange={(e) => setProxyCfg({ ...proxyCfg, authType: e.target.value as "bearer" | "basic" })}
-                  >
-                    <option value="bearer">Bearer APIKEY</option>
-                    <option value="basic">Basic user:pass</option>
-                  </select>
+                    value={proxyCfg.bearerKey}
+                    onChange={(e) => setProxyCfg({ ...proxyCfg, bearerKey: e.target.value })}
+                    placeholder="面板 TG 页生成的 APIKEY"
+                    autoComplete="off"
+                  />
                 </div>
-                {proxyCfg.authType === "bearer" ? (
-                  <div className="space-y-1">
-                    <label className={labelClass}>APIKEY(代理端 APIKEYS)</label>
-                    <input
-                      className={inputClass}
-                      value={proxyCfg.bearerKey}
-                      onChange={(e) => setProxyCfg({ ...proxyCfg, bearerKey: e.target.value })}
-                      placeholder="tgx_..."
-                      autoComplete="off"
-                    />
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="space-y-1">
-                      <label className={labelClass}>用户名</label>
-                      <input
-                        className={inputClass}
-                        value={proxyCfg.basicUser}
-                        onChange={(e) => setProxyCfg({ ...proxyCfg, basicUser: e.target.value })}
-                        placeholder="user"
-                        autoComplete="off"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className={labelClass}>密码</label>
-                      <input
-                        className={inputClass}
-                        type="password"
-                        value={proxyCfg.basicPass}
-                        onChange={(e) => setProxyCfg({ ...proxyCfg, basicPass: e.target.value })}
-                        placeholder="pass"
-                        autoComplete="off"
-                      />
-                    </div>
-                  </div>
-                )}
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={saveProxyCfg}
                     disabled={proxySaving}
-                    className="inline-flex h-9 items-center rounded-md bg-emerald-600 px-4 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                    className="inline-flex h-9 items-center rounded-md bg-emerald-600 px-4 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                   >
                     {proxySaving ? "保存中…" : "保存代理配置"}
                   </button>
-                  {proxyMsg ? <span className="text-xs text-muted-foreground">{proxyMsg}</span> : null}
+                  {proxyMsg ? <span className="text-muted-foreground">{proxyMsg}</span> : null}
                 </div>
               </div>
             ) : null}

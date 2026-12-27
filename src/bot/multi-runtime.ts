@@ -83,7 +83,7 @@ interface BotProfileConfig {
   plugins?: BotPluginsConfig;
   /** AI 客服配置 */
   aiSupport?: AiSupportConfig;
-  /** TGAPI申请 机器人配置（v2.1.6）：启用后实例为纯私聊对话工具机器人（MyTelegramOrgRoBot 复刻） */
+  /** TGAPI申请 机器人配置（v2.1.6）：启用后实例为纯私聊对话工具机器人 */
   tgapi?: TgApiBotConfig;
   /** 普通机器人 /start 欢迎消息（纯文本；空值使用内置默认消息）。 */
   welcomeText?: string;
@@ -632,7 +632,7 @@ async function registerBotCapabilities(
   }
 
   // v2.1.6 TGAPI申请 机器人：启用 tgapi 配置后，实例切换为纯私聊对话工具机器人
-  //（MyTelegramOrgRoBot 复刻：解锁门禁 + 手机号 → Telegram 登录码 → my.telegram.org
+  //（解锁门禁 + 手机号 → Telegram 登录码 → my.telegram.org
   // 抓取/创建 APP）。不注册群验证/指令库/AI 客服能力（私聊文本全部被对话流消费，
   // 群验证 handler 对该类型机器人无意义且可能干扰）。
   // v2.1.7：传入前先 normalize（parseBotProfile 是裸 JSON.parse，这里补齐缺省字段

@@ -2,8 +2,8 @@
  * GET /api/admin/tgapi/proxy — 读取 TGAPI代理配置
  * POST /api/admin/tgapi/proxy — 保存 TGAPI代理配置
  *
- * TGAPI代理: 将 my.telegram.org 申请四步调用经 tgapi-proxy-toolkit 代理转发,
- * 鉴权用 Bearer APIKEY 或 Basic user:pass(与代理端 APIKEYS / CF_PROXY_USERS 共用)。
+ * TGAPI代理: 将 my.telegram.org 申请四步调用转发至 telegram-api-toolkit py 面板(main_proxy.py)
+ * 的 /api/tg/* 接口，鉴权为 Authorization: Bearer <APIKEY>（APIKEY 在面板 TG 页创建）。
  */
 import { NextResponse } from "next/server";
 import { getCurrentAdmin, hasPermission } from "@/lib/auth";
@@ -23,10 +23,7 @@ export async function GET(): Promise<NextResponse> {
 interface ProxySavePayload {
   enabled?: boolean;
   proxyUrl?: string;
-  authType?: "bearer" | "basic";
   bearerKey?: string;
-  basicUser?: string;
-  basicPass?: string;
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
@@ -43,14 +40,10 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   const enabled = body.enabled ? "1" : "0";
   const proxyUrl = String(body.proxyUrl ?? "").trim().replace(/\/+$/, "");
-  const authType = body.authType === "basic" ? "basic" : "bearer";
   const candidate = {
     enabled: enabled === "1",
     proxyUrl,
-    authType,
     bearerKey: String(body.bearerKey ?? ""),
-    basicUser: String(body.basicUser ?? ""),
-    basicPass: String(body.basicPass ?? ""),
   } as const;
   const validationError = validateTgapiProxyConfig(candidate);
   if (validationError) {
@@ -58,10 +51,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   await setAppSetting("tgapi_proxy_enabled", enabled);
   await setAppSetting("tgapi_proxy_url", proxyUrl);
-  await setAppSetting("tgapi_proxy_auth_type", authType);
   await setAppSetting("tgapi_proxy_bearer_key", String(body.bearerKey ?? ""));
-  await setAppSetting("tgapi_proxy_basic_user", String(body.basicUser ?? ""));
-  await setAppSetting("tgapi_proxy_basic_pass", String(body.basicPass ?? ""));
   const config = await getTgapiProxyConfig();
   return NextResponse.json({ ok: true, data: { config }, message: "TGAPI代理配置已保存" });
 }

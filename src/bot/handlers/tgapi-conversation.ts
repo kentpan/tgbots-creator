@@ -48,6 +48,7 @@ import {
   verifyTgApiLoginCode,
   type TgApiFlowTransport,
 } from "@/services/tgapi-apply-transport";
+import type { TgapiAlreadyApplied } from "@/services/tgapi-proxy";
 import {
   briefError,
   buildAppResultHTML,
@@ -679,9 +680,28 @@ async function tgapiMainFlow(
           continue;
         }
         await ctx.reply(
-          kind === "rate-limited" ? sys().requestCodeRejected24h : sys().requestLoginCodeFail(briefError(sentCode.error)),
+          kind === "rate-limited" ? sys().requestCodeRejected24h : sys().requestLoginCodeFail(),
         );
         await sendMenu(ctx);
+        return "done";
+      }
+      if (sentCode.alreadyApplied) {
+        const a = sentCode.alreadyApplied;
+        await conversation.external(async () => {
+          await saveTgApiBotUser({
+            botId,
+            userId,
+            appPhone: a.phone,
+            appId: a.apiId,
+            appHash: a.apiHash,
+          });
+        });
+        await entry.reply(buildAppResultHTML(a.phone, {
+          appId: a.apiId,
+          apiHash: a.apiHash,
+          testConfiguration: { ip: "", dc: "" },
+          productionConfiguration: { ip: "", dc: "" },
+        }), { parse_mode: "HTML", reply_markup: mainMarkup });
         return "done";
       }
       // 发送成功，重置计数（后续登录码错误不属于手机号重试）
@@ -766,6 +786,7 @@ async function tgapiMainFlow(
     if (existingAppHash) {
       const created = await conversation.external(() =>
         createTgApiAppSafe({
+          phone,
           stelToken: login.cookie,
           tgAppHash: existingAppHash,
           appTitle,
@@ -1106,10 +1127,15 @@ async function tgapiMainFlow(
 
 async function requestTgCodeGetRandomHashSafe(
   phone: string,
-): Promise<{ ok: true; hash: string; transport: TgApiFlowTransport } | { ok: false; error: string }> {
+): Promise<{ ok: true; hash: string; transport: TgApiFlowTransport; alreadyApplied?: TgapiAlreadyApplied } | { ok: false; error: string }> {
   try {
     const started = await sendTgApiLoginCode(phone);
-    return { ok: true, hash: started.randomHash, transport: started.transport };
+    return {
+      ok: true,
+      hash: started.randomHash,
+      transport: started.transport,
+      ...(started.alreadyApplied ? { alreadyApplied: started.alreadyApplied } : {}),
+    };
   } catch (error) {
     console.error("TGAPI conversation send_password failed:", error);
     return { ok: false, error: briefError(error) };
@@ -1149,6 +1175,7 @@ async function getTgApiExistingAppSafe(
 
 async function createTgApiAppSafe(
   input: {
+    phone: string;
     stelToken: string;
     tgAppHash: string;
     appTitle: string;

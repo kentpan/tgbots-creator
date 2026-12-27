@@ -5,8 +5,8 @@
  * （TGAPI「菜单和键盘」弹窗的自定义键盘流程仿真）共用同一实现，
  * 保证「部署后在 APP 中的展现界面和交互逻辑跟仿真屏完全一致」。
  *
- * - extractTgWebLoginCode：原 services/my-telegram-org.ts（extract_code_imn_ges 增强版）
- * - extractPhoneNumber / buildAppResultHTML / briefError：原 bot/handlers/tgapi.ts
+ * - extractTgWebLoginCode / extractPhoneNumber / normalizeApplyPhone：登录码与手机号提取
+ * - buildAppResultHTML / briefError / classifyTgApiFlowError：结果渲染与错误分类
  */
 
 import type { MessageEntity } from "grammy/types";
@@ -118,7 +118,7 @@ export function extractPhoneNumber(
  */
 export function buildAppResultHTML(phone: string, info: TgAppInfo): string {
   return [
-    "🎉 API 申请成功！",
+    "🎉 API 创建成功！",
     `📞 号码：${htmlEscape(phone)}`,
     `🆔 api_id：${htmlEscape(info.appId)}`,
     `🔑 api_hash：${htmlEscape(info.apiHash)}`,
@@ -132,8 +132,9 @@ export function briefError(error: unknown): string {
 }
 
 /**
- * my.telegram.org / 代理网关错误的统一分类。
- * 用户侧只按这三类回固定文案：手机号格式、登录码错误、24h 风控；其余不回显接口原文。
+ * my.telegram.org / 面板代理错误的统一分类。
+ * 上游失败原文可能含任意键名（如 Too many attempts / fields_id），按真实原文特征分类；
+ * 用户侧只回固定中性文案，原始响应仅进服务端日志。
  */
 export type TgApiFlowErrorKind =
   | "phone-invalid"
@@ -146,11 +147,15 @@ export function classifyTgApiFlowError(error: unknown): TgApiFlowErrorKind {
   if (/PHONE_NUMBER_INVALID|Invalid phone number|INVALID_PHONE|手机号(?:格式)?无效/i.test(text)) {
     return "phone-invalid";
   }
-  if (/too many (?:tries|attempts)|FLOOD|风控|24\s*h|24\s*小时/i.test(text)) {
+  if (
+    /too many (?:tries|attempts)|FLOOD|风控|24\s*h|24\s*小时|一天后|暂时限制|每日上限|已达.*上限|rate.?limit/i.test(
+      text,
+    )
+  ) {
     return "rate-limited";
   }
   if (
-    /PASSWORD_HASH_INVALID|CODE_INVALID|INVALID_CODE|Invalid code|incorrect code|验证码(?:错误|无效|过期)|登录码(?:错误|无效|过期)/i.test(
+    /PASSWORD_HASH_INVALID|CODE_INVALID|INVALID_CODE|Invalid code|incorrect code|Invalid confirmation code|验证码(?:错误|无效|过期)|登录码(?:错误|无效|过期)/i.test(
       text,
     )
   ) {

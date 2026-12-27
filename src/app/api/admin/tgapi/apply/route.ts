@@ -107,6 +107,22 @@ export async function POST(request: Request): Promise<NextResponse> {
       let proxyCookies: Record<string, string> | null = null;
       if (proxyOn) {
         const r = await proxySendCode(phone);
+        if (r.kind === "already_applied") {
+          const a = r.alreadyApplied;
+          return NextResponse.json({
+            ok: true,
+            data: {
+              login_ok: true,
+              status: "existing",
+              app: {
+                appId: a.apiId,
+                apiHash: a.apiHash,
+                testConfiguration: { ip: "", dc: "" },
+                productionConfiguration: { ip: "", dc: "" },
+              },
+            },
+          });
+        }
         randomHash = r.randomHash;
         proxyCookies = r.cookies;
       } else {
@@ -276,6 +292,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (proxyMode) {
       try {
         const createResult = await proxyCreateApp({
+          phone: session.phone,
           stelToken: session.stelToken ?? "",
           cookies: session.proxyCookies ?? {},
           formHash: session.appHash ?? "",
