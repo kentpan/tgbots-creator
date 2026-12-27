@@ -87,7 +87,6 @@
     "tailwindcss-animate": "^1.0.7",
     "turndown": "^7.2.5",
     "turndown-plugin-gfm": "^1.0.2",
-    "undici": "^6.29.1",
     "uuid": "^11.1.0",
     "vaul": "^1.1.2",
     "z-ai-web-dev-sdk": "^0.0.18",

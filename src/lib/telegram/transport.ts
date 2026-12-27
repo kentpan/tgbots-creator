@@ -15,7 +15,9 @@
  * apiRoot 恒为上游 Bot API 地址（TELEGRAM_API_ROOT 可覆盖，默认 https://api.telegram.org）。
  * Node 环境访问 api.telegram.org 不通时的代理方案在本层实现（telegramProxyFetch）：
  * - 拦截发往上游 Bot API 的请求：代理地址为根路径时走标准 HTTP CONNECT 正向代理
- *   （undici ProxyAgent，鉴权仅发往代理，不透传给 Telegram）；带路径时走旧式 URL 前缀转发
+ *   （零依赖实现 connect-proxy.ts，仅 Node 形态动态加载；鉴权仅发往代理，不透传给
+ *   Telegram；禁用 undici —— 其模块图求值即引用 WeakRef，workerd 无此全局对象，
+ *   2026-12-27 线上 500 事故根因）；带路径时走旧式 URL 前缀转发
  * - 代理开关/地址存于管理后台系统设置（telegram.proxy_enabled / telegram.proxy_url），
  *   不内置任何默认代理地址；15s 内存缓存，保存设置立即失效 —— 无需重启
  * - 代理请求网络层失败（超时/断网）自动用新连接重试一次，仍失败回退直连；
@@ -65,7 +67,6 @@
  *   覆盖遗漏的裸 fetch 调用；instrumentation 启动时装载）
  */
 import type { ApiClientOptions } from "grammy";
-import { ProxyAgent } from "undici";
 
 import { logApi, serializeLogRequestBody } from "@/lib/api-log";
 
@@ -161,7 +162,7 @@ function proxyState(): TelegramProxyState {
 function isNodeRuntime(): boolean {
   // v1.1.5: 补充 workerd 判定 —— OpenNext 部署下 NEXT_RUNTIME 恒为 "nodejs",
   // 但 Cloudflare Workers/Pages 直连 Telegram API、不使用 Node 出站代理
-  // (undici/agent 补丁仅适用于 Node 形态), 与 Edge 形态同口径。
+  // (CONNECT 隧道等 Node 出站补丁仅适用于 Node 形态), 与 Edge 形态同口径。
   // workerd 运行时 navigator.userAgent 固定为 "Cloudflare-Workers"。
   if (process.env.NEXT_RUNTIME === "edge") return false;
   return !(typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers");
@@ -220,14 +221,9 @@ export async function ensureTelegramProxyConfig(): Promise<void> {
   return proxyRefreshInFlight;
 }
 
-/** 标准正向代理(HTTP CONNECT)的 dispatcher 缓存，按代理地址+鉴权配置键隔离 */
-const connectAgents = new Map<string, ProxyAgent>();
-
 /** 保存系统设置后调用：立即失效缓存，下一次 Telegram 请求即读取新配置 */
 export function invalidateTelegramProxyConfig(): void {
   proxyState().loadedAt = 0;
-  for (const agent of connectAgents.values()) void agent.close();
-  connectAgents.clear();
 }
 
 /** 代理开启但未配置地址时返回 null（由候选链显式报错，绝不静默直连） */
@@ -366,21 +362,19 @@ function isForwardProxyUrl(prefix: string): boolean {
   }
 }
 
-/** 构造标准 CONNECT 代理 dispatcher; 鉴权只发给代理本身, 不透传给 Telegram 上游 */
-function getConnectDispatcher(parts: { cleanPrefix: string; authHeader: string | null }): ProxyAgent {
+/** CONNECT 代理鉴权值：APIKey 模式（代理端与 /api/tg/* 共用同一把 key）优先，其次 URL 内嵌 Basic 账密 */
+function connectProxyAuthValue(parts: { authHeader: string | null }): string | null {
   const config = proxyState();
-  const key = `${parts.cleanPrefix}|${config.headerName}|${config.apikey}`;
-  const cached = connectAgents.get(key);
-  if (cached) return cached;
-  const opts: ProxyAgent.Options = { uri: parts.cleanPrefix };
   if (config.apikey.trim()) {
-    opts.headers = { "proxy-authorization": `${config.headerName || "Authorization"}: ${config.apikey}`.trim() };
-  } else if (parts.authHeader) {
-    opts.token = parts.authHeader;
+    return `${config.headerName || "Authorization"}: ${config.apikey}`.trim();
   }
-  const agent = new ProxyAgent(opts);
-  connectAgents.set(key, agent);
-  return agent;
+  return parts.authHeader;
+}
+
+/** 动态加载 Node 形态 CONNECT 隧道 fetch（惰性 chunk，workerd 产物永不求值 undici 时代的崩溃点） */
+async function loadConnectProxyFetch(): Promise<typeof import("./connect-proxy")["connectProxyFetch"]> {
+  const { connectProxyFetch } = await import("./connect-proxy");
+  return connectProxyFetch;
 }
 
 /** 是否发往上游 Bot API 的请求（/bot<token>/<method> 或 /file/bot<token>/...） */
@@ -841,7 +835,7 @@ async function nodeUpstreamTelegramFetch(
       finalUrl: string,
       authHeaders: Record<string, string>,
       allowRetry: boolean,
-      dispatcher?: ProxyAgent,
+      customFetch?: (url: string, init: RequestInit) => Promise<Response>,
     ): Promise<Response> => {
       const attemptOnce = async (): Promise<Response> => {
         // 单次尝试超时 + 调用方 signal 合并（任一触发即中止）
@@ -871,7 +865,7 @@ async function nodeUpstreamTelegramFetch(
             }
             const reqMethod = init?.method ?? req.method;
             const body = init?.body ?? (reqMethod !== "GET" && reqMethod !== "HEAD" ? req.body : undefined);
-            const fetchInit: RequestInit & { dispatcher?: ProxyAgent } = {
+            const fetchInit: RequestInit = {
               method: reqMethod,
               headers: initHeaders,
               body,
@@ -880,22 +874,20 @@ async function nodeUpstreamTelegramFetch(
               // （404 页/挑战页），跟随只会把垃圾响应丢给 grammY 解析崩溃
               redirect: "manual" as const,
               ...(body && typeof body !== "string" ? { duplex: "half" as const } : {}),
-              ...(dispatcher ? { dispatcher } : {}),
             };
-            return await underlying()(finalUrl, fetchInit);
+            return await (customFetch ?? underlying())(finalUrl, fetchInit);
           }
           const headers = new Headers(init?.headers ?? undefined);
           for (const [headerName, headerValue] of Object.entries(authHeaders)) {
             headers.set(headerName, headerValue);
           }
-          const fetchInit: RequestInit & { dispatcher?: ProxyAgent } = {
+          const fetchInit: RequestInit = {
             ...(init ?? {}),
             headers,
             signal: attemptController.signal,
             redirect: "manual", // 同上：不跟随代理站 308
-            ...(dispatcher ? { dispatcher } : {}),
           };
-          return await underlying()(finalUrl, fetchInit);
+          return await (customFetch ?? underlying())(finalUrl, fetchInit);
         } finally {
           clearTimeout(attemptTimer);
         }
@@ -929,13 +921,24 @@ async function nodeUpstreamTelegramFetch(
       const finalUrl = isForward
         ? target.href
         : applyProxyPrefix(parts.cleanPrefix, telegramUpstreamRoot()) + target.pathname + target.search;
-      const dispatcher = isForward ? getConnectDispatcher(parts) : undefined;
+      // 标准正向代理：鉴权只发代理本身；CONNECT 隧道实现按需动态加载（Node 形态专属）
+      const connectFetch = isForward
+        ? (url: string, fetchInit: RequestInit): Promise<Response> =>
+            loadConnectProxyFetch().then((fetchImpl) =>
+              fetchImpl({
+                proxyUrl: parts.cleanPrefix,
+                proxyAuthHeaderValue: connectProxyAuthValue(parts),
+                targetUrl: url,
+                init: fetchInit,
+              }),
+            )
+        : undefined;
       try {
         const response = await callViaProxy(
           finalUrl,
           isForward ? {} : proxyAuthHeaders(parts),
           offset === 0,
-          dispatcher,
+          connectFetch,
         );
         // v2.1.0 响应可用性校验：3xx 重定向页 / HTML 错误页视为该条目失败
         // （上游 Bot API /bot 调用恒返回 JSON；部署站旧版无 tg-proxy 路由时会
