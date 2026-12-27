@@ -246,6 +246,8 @@ export interface TgApiSystemTexts {
   gateBanTriggered: string;
   /** v4.0.6 风控中再次尝试验证的提示（minutes = 剩余分钟，向上取整） */
   gateBanActive: (minutes: number) => string;
+  /** v4.0.6 「取消」键盘按钮重置流程时的确认文案（随 remove_keyboard 发送，清残留键盘） */
+  cancelled: string;
 }
 
 export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
@@ -273,6 +275,7 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
     descriptionInvalid: "APP 描述不合法：请输入 1-200 个字符。",
     gateBanTriggered: "⚠️ 连续 3 次验证失败，请 30 分钟后再试。",
     gateBanActive: (minutes) => `⚠️ 验证失败次数过多，请约 ${minutes} 分钟后再试。`,
+    cancelled: "❌ 已取消当前操作。",
   },
   en: {
     networkRetry: "🌐 Network fluctuation, retrying...",
@@ -310,6 +313,7 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
       "⚠️ Verification failed 3 times in a row. Please try again in 30 minutes.",
     gateBanActive: (minutes) =>
       `⚠️ Too many failed attempts. Please try again in about ${minutes} minutes.`,
+    cancelled: "❌ Operation cancelled.",
   },
 };
 

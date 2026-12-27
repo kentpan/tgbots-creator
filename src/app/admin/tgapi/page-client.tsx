@@ -448,7 +448,7 @@ export function TgApiPageClient({
         </div>
       ) : null}
 
-      {unlockPanel && unlockPanel.gateBans.length > 0 ? (
+      {unlockPanel ? (
         <div className="rounded-xl border bg-card">
           <div className="flex items-center justify-between border-b px-4 py-3">
             <div className="text-sm font-semibold">
@@ -473,7 +473,14 @@ export function TgApiPageClient({
                 </tr>
               </thead>
               <tbody>
-                {unlockPanel.gateBans.map((ban) => (
+                {unlockPanel.gateBans.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-sm text-muted-foreground">
+                      暂无风控用户
+                    </td>
+                  </tr>
+                ) : (
+                  unlockPanel.gateBans.map((ban) => (
                   <tr key={ban.id} className="border-b last:border-0">
                     <td className="px-4 py-3 text-sm font-mono">{ban.id}</td>
                     <td className="px-4 py-3 font-mono text-sm">{ban.userId}</td>
@@ -509,7 +516,7 @@ export function TgApiPageClient({
                       )}
                     </td>
                   </tr>
-                ))}
+                )))}
               </tbody>
             </table>
           </div>

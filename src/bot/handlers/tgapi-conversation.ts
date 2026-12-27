@@ -61,7 +61,6 @@ import {
   checkTgApiGateBan,
   checkTgApiGateMethod,
   clearTgApiGateBanFails,
-  isTgApiGateConfigured,
   persistTgApiUnlock,
   recordTgApiGateFailAndBan,
   sendTgApiStarsInvoice,
@@ -312,6 +311,13 @@ async function tgapiMainFlow(
   const sys = (): typeof TGAPI_SYSTEM_TEXTS[TgApiLang] => TGAPI_SYSTEM_TEXTS[lang];
   const texts = () => resolveTgApiTexts(cfg, lang);
 
+  /**
+   * v4.0.6 退出判定：/start 或「取消」键盘按钮在任意等待点等价 —— 整体重置
+   * （未解锁 → 回门禁；已解锁 → 回主键盘），绝不再把「取消」当验证码/手机号处理。
+   */
+  const isExit = (target: { msg?: { text?: string } }): boolean =>
+    isRestart(target) || (target.msg?.text?.trim() ?? "") === texts().cancelLabel;
+
   /** 主键盘 markup（常驻键盘；设置类确认/创建结果收尾随本键盘一并重新显示） */
   const mainMarkup = renderCustomKeyboardMarkup(keyboard);
 
@@ -322,6 +328,27 @@ async function tgapiMainFlow(
       if (button.kind === "text") buttonByText.set(button.text.trim(), button);
     }
   }
+
+  /**
+   * v4.0.6 创建流程的门禁开关（/createapi 指令与按钮同源）：
+   * 指令无按钮 action，以键盘树中「创建API」按钮的 tgapi_unlock 配置为准。
+   */
+  const hasCreateUnlock = (rows: CustomKeyboardConfig["root"]["rows"]): boolean => {
+    for (const row of rows) {
+      for (const btn of row.buttons) {
+        if (
+          btn.action?.type === "tgapi_func" &&
+          btn.action.tgapi_func === "create" &&
+          btn.action.tgapi_unlock === true
+        ) {
+          return true;
+        }
+        if (btn.submenu && hasCreateUnlock(btn.submenu.rows)) return true;
+      }
+    }
+    return false;
+  };
+  const createUnlockRequired = hasCreateUnlock(keyboard.root.rows);
 
   /** 文本 → 分发动作（键盘按钮优先，其次固定指令映射） */
   const resolveAction = (
@@ -537,6 +564,12 @@ async function tgapiMainFlow(
   };
 
   const runGateStep = async (entry: FlowCtx): Promise<StepResult> => {
+    // 「取消」键盘按钮 = 重置：清掉残留的子流程键盘（取消按钮等），随后
+    // 由调用方回到门禁消息（未解锁）或主键盘（按钮级门禁步 → showMenu）。
+    const exitGate = async (target: FlowCtx): Promise<StepResult> => {
+      await target.reply(sys().cancelled, { reply_markup: { remove_keyboard: true } });
+      return "restart";
+    };
     if (cfg.unlockMode === "captcha") {
       // v4.0.6 风控硬控：封禁中的用户不进入验证流程（/start 可重入；到期懒判定放行）
       const ban = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
@@ -545,7 +578,7 @@ async function tgapiMainFlow(
         while (true) {
           const evt = await conversation.wait();
           lang = langOf(evt);
-          if (isRestart(evt)) return "restart";
+          if (isExit(evt)) return await exitGate(evt);
           const stillBanned = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
           if (!stillBanned.banned) {
             // 封禁到期（懒判定已改写 expired）：回落正常验证流程
@@ -566,7 +599,8 @@ async function tgapiMainFlow(
         }
         const evt = await conversation.wait();
         lang = langOf(evt);
-        if (isRestart(evt)) return "restart";
+        // 「取消」绝不当验证码核验（不消耗外部核验次数、不计风控失败）
+        if (isExit(evt)) return await exitGate(evt);
         if (evt.callbackQuery?.data === TGAPI_GATE_CALLBACK) {
           await evt.answerCallbackQuery().catch(() => undefined);
           // 点击验证按钮 → 输码提示（下一条文本即验证码）
@@ -592,7 +626,7 @@ async function tgapiMainFlow(
     while (true) {
       const evt = await conversation.wait();
       lang = langOf(evt);
-      if (isRestart(evt)) return "restart";
+      if (isExit(evt)) return await exitGate(evt);
       if (evt.callbackQuery?.data !== TGAPI_GATE_CALLBACK) {
         // 未点击验证按钮：重发门禁消息（stars 解锁以按钮进入发票支付为唯一入口）
         await evt.reply(texts().unlockPrompt, { reply_markup: gateMarkup });
@@ -607,7 +641,7 @@ async function tgapiMainFlow(
           while (true) {
             const idle = await conversation.wait();
             lang = langOf(idle);
-            if (isRestart(idle)) return "restart";
+            if (isExit(idle)) return await exitGate(idle);
             await idle.reply(sys().starsNotConfigured);
           }
         }
@@ -633,7 +667,7 @@ async function tgapiMainFlow(
             }
             return "done";
           }
-          if (isRestart(pay)) return "restart";
+          if (isExit(pay)) return await exitGate(pay);
           await pay.reply(sys().starsInvoicePending);
         }
       }
@@ -684,22 +718,17 @@ async function tgapiMainFlow(
     const phoneExhaustedText =
       `${texts().invalidPhoneFormat}\n\n已连续 3 次手机号格式错误，请发送 /start 重新开始。`;
     while (!phone) {
-      const cancelLabel = texts().cancelLabel;
       await entry.reply(texts().askPhone, {
         parse_mode: "HTML",
-        reply_markup: requestContactKeyboard(texts().shareContactLabel, cancelLabel),
+        reply_markup: requestContactKeyboard(texts().shareContactLabel, texts().cancelLabel),
       });
       let candidate: string | null = null;
       while (true) {
         const evt = await conversation.wait();
         lang = langOf(evt);
-        if (isRestart(evt)) return "restart";
+        // 「取消」= 重置：回主键盘（runCreateFlow 的 restart 分支已置 showMenu）
+        if (isExit(evt)) return "restart";
         const contactPhone = evt.msg?.contact?.phone_number ?? null;
-        const text = evt.msg?.text?.trim() ?? "";
-        if (text === cancelLabel) {
-          await sendMenu(evt);
-          return "done";
-        }
         candidate = extractPhoneNumber(evt.msg?.text ?? "", evt.msg?.entities, contactPhone);
         if (candidate) break;
         phoneAttempts += 1;
@@ -777,7 +806,8 @@ async function tgapiMainFlow(
       while (true) {
         const evt = await conversation.wait();
         lang = langOf(evt);
-        if (isRestart(evt)) return { kind: "restart" };
+        // 「取消」= 重置（键盘已随发码移除；restart 后由主键盘消息恢复）
+        if (isExit(evt)) return { kind: "restart" };
         const rawText = evt.msg?.text ?? evt.msg?.caption ?? "";
         const codeEntities = evt.msg?.entities ?? evt.msg?.caption_entities;
         const extracted = extractTgWebLoginCode(rawText, codeEntities);
@@ -926,16 +956,10 @@ async function tgapiMainFlow(
   let showMenu = fromStart;
 
   outer: while (true) {
-    // —— 入口门禁（v2.2.7 核心）：门禁已配置且未验证 → 消息+内嵌按钮 → 验证 → 调起键盘 ——
-    if (
-      isTgApiGateConfigured(cfg) &&
-      !(await conversation.external(async () => Boolean(await getTgApiUnlock(botId, userId))))
-    ) {
-      const gate = await runGateStep(ctx);
-      if (gate === "restart") continue outer; // /start 重入：未解锁仍先过门禁
-      // 验证通过：调起自定义键盘（“通过后调起自定义键盘”）
-      showMenu = true;
-    }
+    // v4.0.6 语义修正：删除 v2.2.7 的「入口门禁」——门禁挂载在「创建API」按钮上
+    // （tgapi_unlock=true），/start 与任意消息一律先显示欢迎消息+主键盘；
+    // 只有点击带门禁开关的按钮（或 /createapi 指令）且未解锁时才发门禁消息
+    // （见下方「通用门禁中间件步」）。
 
     // —— 主键盘消息 ——
     if (showMenu) {
@@ -948,15 +972,10 @@ async function tgapiMainFlow(
       const evt = await conversation.wait();
       lang = langOf(evt);
       const text = (evt.msg?.text ?? "").trim();
-      if (isRestart(evt)) {
+      // 「/start」与「取消」键盘按钮等价：重置回主键盘初始状态
+      if (isExit(evt)) {
         showMenu = true;
         continue outer;
-      }
-      // 「取消」键盘按钮（手机号输入等阶段残留）：点击后恢复主键盘，
-      // 不能落进 unknownInputHint 让旧键盘一直挂着
-      if (text === texts().cancelLabel) {
-        await sendMenu(evt);
-        continue;
       }
 
       const contact = evt.msg?.contact;
@@ -996,12 +1015,17 @@ async function tgapiMainFlow(
         continue outer;
       }
 
-      // —— 通用门禁中间件步（tgapi-gate 组件）：按钮声明 tgapi_unlock 且未解锁 → 先过门禁 ——
-      if (resolved.action?.tgapi_unlock === true) {
+      // —— 通用门禁中间件步（tgapi-gate 组件）：按钮声明 tgapi_unlock（或
+      // /createapi 指令映射到带 tgapi_unlock 的创建按钮）且未解锁 → 先过门禁 ——
+      const unlockRequired =
+        resolved.action?.tgapi_unlock === true ||
+        (resolved.func === "create" && !resolved.action && createUnlockRequired);
+      if (unlockRequired) {
         const unlocked = await conversation.external(async () => Boolean(await getTgApiUnlock(botId, userId)));
         if (!unlocked) {
           const gate = await runGateStep(evt);
           if (gate === "restart") {
+            // 取消/重入：回欢迎消息+主键盘（与解锁状态无关）
             showMenu = true;
             continue outer;
           }
@@ -1092,14 +1116,10 @@ async function tgapiMainFlow(
           while (!myHandled) {
             const codeEvt = await conversation.wait();
             lang = langOf(codeEvt);
-            if (isRestart(codeEvt)) {
+            // 「/start」与「取消」等价：重置回主键盘初始状态
+            if (isExit(codeEvt)) {
               showMenu = true;
               continue outer;
-            }
-            const codeRaw = (codeEvt.msg?.text ?? "").trim();
-            if (codeRaw === texts().cancelLabel) {
-              await sendMenu(codeEvt);
-              break;
             }
             const extracted = extractTgWebLoginCode(
               codeEvt.msg?.text ?? "",
@@ -1200,7 +1220,7 @@ async function tgapiMainFlow(
           while (!chosen) {
             const pick = await conversation.wait();
             lang = langOf(pick);
-            if (isRestart(pick)) {
+            if (isExit(pick)) {
               showMenu = true;
               continue outer;
             }
@@ -1262,7 +1282,7 @@ async function tgapiMainFlow(
           while (!settled) {
             const input = await conversation.waitFor("message:text");
             lang = langOf(input);
-            if (isRestart(input)) {
+            if (isExit(input)) {
               showMenu = true;
               continue outer;
             }
@@ -1292,7 +1312,7 @@ async function tgapiMainFlow(
           while (!settled) {
             const input = await conversation.waitFor("message:text");
             lang = langOf(input);
-            if (isRestart(input)) {
+            if (isExit(input)) {
               showMenu = true;
               continue outer;
             }
