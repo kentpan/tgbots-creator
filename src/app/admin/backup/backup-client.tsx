@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { formatBeijingDateTime } from "@/utils/datetime";
 import {
   AlertTriangle,
   Clock,
@@ -110,8 +111,8 @@ function formatTimeFull(iso: string): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  const pad = (n: number, l = 2) => String(n).padStart(l, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  // 统一北京时间（Asia/Shanghai）：此前用浏览器本地时区拼接，非 +8 环境展示错误
+  return formatBeijingDateTime(d);
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {

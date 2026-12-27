@@ -12,6 +12,7 @@ import { SubmitButton } from "@/components/admin/submit-button";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import {
   deleteTgApiBotAction,
+  liftTgApiGateBanAction,
   revokeTgApiUnlockAction,
   toggleTgApiBotAction,
 } from "./actions";
@@ -31,6 +32,7 @@ const NOTICES: Record<string, string> = {
   enabled: "机器人已启用",
   disabled: "机器人已停用",
   revoked: "已撤销该用户的解锁状态",
+  lifted: "已解除该用户的风控限制",
 };
 
 const ERRORS: Record<string, string> = {
@@ -93,6 +95,21 @@ export interface TgApiUnlockItem {
   deleted: boolean;
 }
 
+/** v4.0.6 门禁风控台账行（仅含触发过封禁的用户） */
+export interface TgApiGateBanItem {
+  id: string;
+  userId: string;
+  username: string | null;
+  /** active=风控中 / expired=已过期（懒判定）/ lifted=管理员解除 */
+  status: string;
+  /** 剩余分钟（仅 active 有值） */
+  remainingMinutes: number | null;
+  /** 封禁开始时间（北京时间，服务端预格式化） */
+  time: string;
+  /** 封禁到期时间（北京时间，服务端预格式化） */
+  untilTime: string;
+}
+
 export function TgApiPageClient({
   bots,
   methods,
@@ -111,8 +128,13 @@ export function TgApiPageClient({
   notices: { saved?: string; error?: string; deploy?: string; deployMsg?: string };
   /** ?edit=1 时自动打开该机器人的「菜单和键盘」弹窗 */
   editBotId: string | null;
-  /** ?bot=<id>（无 edit=1）：解锁用户面板 */
-  unlockPanel: { botId: string; botName: string; unlocks: TgApiUnlockItem[] } | null;
+  /** ?bot=<id>（无 edit=1）：解锁用户面板（含 v4.0.6 风控用户表） */
+  unlockPanel: {
+    botId: string;
+    botName: string;
+    unlocks: TgApiUnlockItem[];
+    gateBans: TgApiGateBanItem[];
+  } | null;
 }) {
   // 部署状态：客户端挂载后异步探测（SSR 不做网络探测）
   const [deployChecks, setDeployChecks] = useState<Record<string, BotDeployCheck>>({});
@@ -400,7 +422,7 @@ export function TgApiPageClient({
                         {unlock.deleted ? (
                           <span className="text-muted-foreground">已失效（历史记录）</span>
                         ) : (
-                          <span className="font-medium text-green-600">有效</span>
+                          <span className="font-medium text-green-600">已解锁</span>
                         )}
                       </td>
                       <td className="px-4 py-3">
@@ -420,6 +442,74 @@ export function TgApiPageClient({
                     </tr>
                   ))
                 )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      {unlockPanel && unlockPanel.gateBans.length > 0 ? (
+        <div className="rounded-xl border bg-card">
+          <div className="flex items-center justify-between border-b px-4 py-3">
+            <div className="text-sm font-semibold">
+              风控用户 · {unlockPanel.botName}（{unlockPanel.gateBans.length} 人）
+              <span className="ml-2 text-sm font-normal text-muted-foreground">
+                连续 3 次验证失败自动封禁 30 分钟；到期状态在用户再次验证或打开本列表时刷新
+              </span>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead>
+                <tr className="border-b text-left text-sm text-muted-foreground">
+                  <th className="px-4 py-3 font-medium">ID</th>
+                  <th className="px-4 py-3 font-medium">用户 ID</th>
+                  <th className="px-4 py-3 font-medium">用户名</th>
+                  <th className="px-4 py-3 font-medium">连续失败次数</th>
+                  <th className="px-4 py-3 font-medium">封禁时间</th>
+                  <th className="px-4 py-3 font-medium">到期时间</th>
+                  <th className="px-4 py-3 font-medium">状态</th>
+                  <th className="px-4 py-3 font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {unlockPanel.gateBans.map((ban) => (
+                  <tr key={ban.id} className="border-b last:border-0">
+                    <td className="px-4 py-3 text-sm font-mono">{ban.id}</td>
+                    <td className="px-4 py-3 font-mono text-sm">{ban.userId}</td>
+                    <td className="px-4 py-3 text-sm">
+                      {ban.username ? `@${ban.username}` : "-"}
+                    </td>
+                    <td className="px-4 py-3 text-sm">3 次</td>
+                    <td className="px-4 py-3 text-sm text-muted-foreground">{ban.time}</td>
+                    <td className="px-4 py-3 text-sm text-muted-foreground">{ban.untilTime}</td>
+                    <td className="px-4 py-3 text-sm">
+                      {ban.status === "active" ? (
+                        <span className="font-medium text-red-600">
+                          风控30分钟（剩余 {ban.remainingMinutes ?? 0} 分钟）
+                        </span>
+                      ) : ban.status === "lifted" ? (
+                        <span className="text-muted-foreground">已解除</span>
+                      ) : (
+                        <span className="text-muted-foreground">已过期</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3">
+                      {ban.status === "active" ? (
+                        <ConfirmDialog
+                          title="解除风控"
+                          description={`确定解除用户 ${ban.username ? `@${ban.username}` : `#${ban.userId}`} 的风控限制吗？解除后该用户立即可重新进行门禁验证（记录保留为「已解除」）。`}
+                          action={liftTgApiGateBanAction}
+                          fields={{ id: ban.id, bot_id: unlockPanel.botId }}
+                          trigger="解除风控"
+                          triggerClassName="inline-flex h-8 items-center rounded-md border border-amber-200 px-3 text-sm font-medium text-amber-700 hover:bg-amber-50"
+                        />
+                      ) : (
+                        <span className="text-sm text-muted-foreground">-</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

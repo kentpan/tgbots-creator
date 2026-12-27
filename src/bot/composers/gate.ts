@@ -5,7 +5,12 @@ import { getTgApiUnlock, getVerificationMethod } from "@/database/operations";
 import { parseCodeApiConfig, verifyCodeExternally } from "@/services/external-verify";
 import { parseBotFeatureConfig, type BotFeatureConfig } from "@/services/bot-feature-config";
 import { parseVerificationParams, VERIFICATION_TEXT_DEFAULTS } from "@/services/verification-methods";
-import { persistTgApiUnlock } from "../tgapi-gate";
+import {
+  checkTgApiGateBan,
+  clearTgApiGateBanFails,
+  persistTgApiUnlock,
+  recordTgApiGateFailAndBan,
+} from "../tgapi-gate";
 import { htmlEscape } from "@/utils/html";
 
 /**
@@ -18,6 +23,12 @@ import { htmlEscape } from "@/utils/html";
  * 门禁方式（v2.3 星星解锁已移除）：固定验证码解锁 —— 绑定验证方式库中的
  * code_api 方式（外部 API 核验，StatelessQuestion force-reply）。
  */
+
+/** v4.0.6 风控文案（中性；与 TGAPI 门禁同一风控台账，此处为固定中文提示） */
+const TGAPI_GATE_BAN_TEXTS = {
+  triggered: "⚠️ 连续 3 次验证失败，请 30 分钟后再试。",
+  active: (minutes: number) => `⚠️ 验证失败次数过多，请约 ${minutes} 分钟后再试。`,
+};
 
 /** 门禁解锁挑战的 stateless-question（独立于加群验证的 tgcode，互不串扰） */
 const gateQuestion = new StatelessQuestion<BotContext>(
@@ -147,17 +158,29 @@ async function handleGateAnswer(
     await ctx.reply("⚠️ 验证配置异常，请联系管理员。");
     return;
   }
+  // v4.0.6 风控硬控：封禁中的用户不接受验证码输入（与 TGAPI 门禁同一风控台账）
+  const ban = await checkTgApiGateBan({ botId }, BigInt(userId));
+  if (ban.banned) {
+    await ctx.reply(TGAPI_GATE_BAN_TEXTS.active(ban.remainingMinutes));
+    return;
+  }
   const result = await verifyCodeExternally(apiConfig, {
     userId: BigInt(userId),
     username: ctx.from?.username ?? null,
     code,
   });
   if (!result.ok) {
-    await ctx.reply(
-      result.networkError
-        ? "🌐 网络异常，本次未消耗机会，请重新发送验证码。"
-        : `❌ ${result.message}`,
+    if (result.networkError) {
+      await ctx.reply("🌐 网络异常，本次未消耗机会，请重新发送验证码。");
+      return;
+    }
+    // v4.0.6 风控硬控：核验失败计入连续失败数，3 次 → 封禁 30 分钟
+    const banned = await recordTgApiGateFailAndBan(
+      { botId },
+      BigInt(userId),
+      ctx.from?.username ?? null,
     );
+    await ctx.reply(banned ? TGAPI_GATE_BAN_TEXTS.triggered : `❌ ${result.message}`);
     return;
   }
 
@@ -172,6 +195,8 @@ async function handleGateAnswer(
     await ctx.reply("⚠️ 解锁状态保存失败，请重试。");
     return;
   }
+  // 解锁成功：清除风控连续失败累计
+  await clearTgApiGateBanFails({ botId }, BigInt(userId));
   ctx.session.gateChallenge = undefined;
   await ctx.reply("✅ 解锁成功！请返回并重新点击刚才的按钮。");
   console.log(`[gate] bot #${botId} user ${userId} unlocked (method=${method.type})`);

@@ -46,6 +46,7 @@ import {
 } from "@/services/tgapi-apply-transport";
 import {
   briefError,
+  buildAlreadyAppliedHTML,
   buildAppResultHTML,
   classifyTgApiFlowError,
   extractPhoneNumber,
@@ -55,9 +56,12 @@ import { registerBuiltinCommandHandlers } from "./builtin-commands";
 import { registerTgApiConversation } from "./tgapi-conversation";
 import type { BotFeatureConfig } from "@/services/bot-feature-config";
 import {
+  checkTgApiGateBan,
   checkTgApiGateMethod,
+  clearTgApiGateBanFails,
   createTgApiGateRouter,
   persistTgApiUnlock,
+  recordTgApiGateFailAndBan,
   sendTgApiStarsInvoice,
   verifyTgApiUnlockCode,
 } from "../tgapi-gate";
@@ -281,6 +285,12 @@ export async function registerTgApiHandlers(
       await ctx.reply(sys.switchedToStars);
       return;
     }
+    // v4.0.6 风控硬控：封禁中的用户不接受验证码输入（到期懒判定放行）
+    const ban = await checkTgApiGateBan(gateDeps, BigInt(from.id));
+    if (ban.banned) {
+      await ctx.reply(sys.gateBanActive(ban.remainingMinutes));
+      return;
+    }
     const check = await checkTgApiGateMethod(gateDeps);
     if (check.kind === "method-missing") {
       await ctx.reply(sys.methodMissing);
@@ -305,12 +315,16 @@ export async function registerTgApiHandlers(
       },
     );
     if (!result.ok) {
-      // 网络故障不计入用户侧任何代价，明确说明并附带具体原因便于管理员排查
-      await ctx.reply(
-        result.networkError
-          ? `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys.unlockNetworkRetry}`
-          : result.message,
-      );
+      if (result.networkError) {
+        // 网络故障不计入用户侧任何代价，明确说明并附带具体原因便于管理员排查
+        await ctx.reply(
+          `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys.unlockNetworkRetry}`,
+        );
+        return;
+      }
+      // v4.0.6 风控硬控：核验失败计入连续失败数，3 次 → 封禁 30 分钟
+      const banned = await recordTgApiGateFailAndBan(gateDeps, BigInt(from.id), from.username ?? null);
+      await ctx.reply(banned ? sys.gateBanTriggered : result.message);
       return;
     }
     const persisted = await persistTgApiUnlock(
@@ -323,6 +337,8 @@ export async function registerTgApiHandlers(
       await ctx.reply(sys.unlockPersistFail);
       return;
     }
+    // 解锁成功：清除风控连续失败累计
+    await clearTgApiGateBanFails(gateDeps, BigInt(from.id));
     ctx.session.tgapiStarsInvoiceSent = false;
     // 解锁通过 → 直接进入下一步（单条手机号提示；不再发送单独成功消息）
     await beginApplication(ctx, lang);
@@ -500,10 +516,10 @@ export async function registerTgApiHandlers(
   }
 
   /**
-   * 我的API功能（v2.1.16 需求5，图2格式）：展示已创建的 api_id / api_hash。
-   * 格式逐字对齐图2：📱 号码 / 🆔 api_id / 🔑 api_hash 三行；未创建时给出明确引导。
-   * v2.1.16 指令消息槽位：按钮配置 tgapi_success/tgapi_fail 时按模板渲染
-   *（{{phone}}/{{api_id}}/{{api_hash}} 变量；留空用内置默认三行格式）。
+   * 我的API功能（v4.0.6 实时检测）：用台账已存手机号真实登录 my.telegram.org
+   * 检测是否已申请 —— 发码 → 会话进入 code 状态（myCheck=true）→ 用户转发
+   * Telegram 登录码 → 登录抓取 /apps：已有 APP 返回四行明文凭据；无 APP 返回
+   * 未申请提示。发码阶段代理通道可直接返回 already_applied（无需验证码）。
    */
   async function runMyApi(
     ctx: BotContext,
@@ -512,31 +528,75 @@ export async function registerTgApiHandlers(
   ): Promise<void> {
     const from = ctx.from;
     if (!from || from.is_bot) return;
+    const texts = resolveTgApiTexts(cfg, lang);
+    const sys = TGAPI_SYSTEM_TEXTS[lang];
     const botUser = await getTgApiBotUser(botId, BigInt(from.id));
     const templateText = (template: MenuTgApiResponse | undefined): string => {
       const primary = (lang === "zh" ? template?.zh : template?.en)?.trim() ?? "";
       return primary || (lang === "zh" ? template?.en : template?.zh)?.trim() || "";
     };
-    if (!botUser?.appId) {
+    if (!botUser?.appPhone) {
+      // 没有任何已申请记录（连手机号都没有）：无从检测，直接回未申请提示
       const failRaw = templates ? templateText(templates.fail) : "";
       await ctx.reply(
-        renderMenuTemplate(failRaw || resolveTgApiTexts(cfg, lang).myApiEmpty, varsFromContext(ctx)),
+        renderMenuTemplate(failRaw || texts.myApiEmpty, varsFromContext(ctx)),
       );
       return;
     }
-    const vars = {
-      ...varsFromContext(ctx),
-      phone: botUser.appPhone ?? "-",
-      api_id: botUser.appId,
-      api_hash: botUser.appHash ?? "-",
-    };
-    const successRaw = templates ? templateText(templates.success) : "";
-    await ctx.reply(
-      renderMenuTemplate(successRaw || resolveTgApiTexts(cfg, lang).myApiResult, vars),
-    );
-    console.log(
-      `TGAPI bot #${botId} my api delivered: user ${from.id} app_id=${botUser.appId}`,
-    );
+    const phone = botUser.appPhone;
+    try {
+      const sent = await sendTgApiLoginCode(phone);
+      if (sent.alreadyApplied) {
+        const a = sent.alreadyApplied;
+        await saveTgApiBotUser({
+          botId,
+          userId: BigInt(from.id),
+          appPhone: a.phone,
+          appId: a.apiId,
+          appHash: a.apiHash,
+        });
+        await ctx.reply(buildAlreadyAppliedHTML(a.phone, {
+          appId: a.apiId,
+          apiHash: a.apiHash,
+          testConfiguration: { ip: "", dc: "" },
+          productionConfiguration: { ip: "", dc: "" },
+        }), { parse_mode: "HTML" });
+        return;
+      }
+      if (!sent.randomHash) {
+        // 代理通道异常兜底：发码成功但没有 random_hash 无法继续（真实失败已在 transport 层抛错）
+        throw new Error("TGAPI my-check send_code returned empty random_hash");
+      }
+      ctx.session.tgapi = {
+        state: "code",
+        phone,
+        phoneAttempts: 0,
+        randomHash: sent.randomHash,
+        transport: sent.transport,
+        myCheck: true,
+      };
+      // 我的API 按钮的失败槽位模板随会话透传（code 状态结束后按 myApiEmpty 渲染）
+      ctx.session.tgapiPendingSlot =
+        templates?.success || templates?.fail
+          ? { success: templates.success, fail: templates.fail }
+          : undefined;
+      await ctx.reply(texts.afterRecvdCode, { parse_mode: "HTML" });
+    } catch (error) {
+      console.error(
+        `TGAPI bot #${botId} my-check send_password failed: user ${from.id} phone=${phone.slice(0, 6)}****:`,
+        error,
+      );
+      const kind = classifyTgApiFlowError(error);
+      if (kind === "phone-invalid") {
+        // 存量手机号本身无效：按未申请处理并引导创建
+        const failRaw = templates ? templateText(templates.fail) : "";
+        await ctx.reply(renderMenuTemplate(failRaw || texts.myApiEmpty, varsFromContext(ctx)));
+        return;
+      }
+      await ctx.reply(
+        kind === "rate-limited" ? sys.requestCodeRejected24h : sys.requestLoginCodeFail(),
+      );
+    }
   }
 
   // v2.1.16：TGAPI 内置功能执行器（菜单按钮 tgapi_func 点击统一入口，bot-menu 渲染层调用）。
@@ -743,7 +803,7 @@ export async function registerTgApiHandlers(
           appId: a.apiId,
           appHash: a.apiHash,
         });
-        await ctx.reply(buildAppResultHTML(a.phone, {
+        await ctx.reply(buildAlreadyAppliedHTML(a.phone, {
           appId: a.apiId,
           apiHash: a.apiHash,
           testConfiguration: { ip: "", dc: "" },
@@ -814,6 +874,12 @@ export async function registerTgApiHandlers(
     if (!providedCode) {
       // 原实现：IN_VALID_CODE_PVDED 并回退 INPUT_PHONE_NUMBER（要求重新输手机号）
       await editProgress(texts.invalidCode, true);
+      if (flow.myCheck) {
+        // 我的API 实时检测：验证码无效直接结束（与创建流程的回退手机号语义不同）
+        ctx.session.tgapi = undefined;
+        ctx.session.tgapiPendingSlot = undefined;
+        return;
+      }
       ctx.session.tgapi = { ...ctx.session.tgapi, state: "phone" };
       return;
     }
@@ -839,6 +905,51 @@ export async function registerTgApiHandlers(
         return;
       }
 
+      if (flow.myCheck) {
+        // 我的API 实时检测（v4.0.6）：登录后只抓取 /apps 判定，不走创建流程。
+        let checkScraped: TgOrgScrapeResult | null = null;
+        try {
+          const fetched = await getTgApiApp(login.cookie, login.transport);
+          checkScraped = fetched.result;
+        } catch (error) {
+          console.error(`TGAPI bot #${botId} my-check scrape failed: user ${from.id}:`, error);
+        }
+        if (checkScraped?.ok && checkScraped.info) {
+          // 已申请：四行明文凭据回执并同步台账
+          await saveTgApiBotUser({
+            botId,
+            userId: BigInt(from.id),
+            appPhone: flow.phone,
+            appId: checkScraped.info.appId,
+            appHash: checkScraped.info.apiHash,
+          });
+          await editProgress(buildAlreadyAppliedHTML(flow.phone, checkScraped.info), true);
+          console.log(
+            `TGAPI bot #${botId} my-check applied: user ${from.id} app_id=${checkScraped.info.appId}`,
+          );
+        } else if (checkScraped && !checkScraped.ok && checkScraped.appHash) {
+          // 抓取返回创建表单 hash = 该号码尚无 APP → 未申请提示
+          const slot = ctx.session.tgapiPendingSlot;
+          const failRaw = slot
+            ? ((lang === "zh" ? slot.fail?.zh : slot.fail?.en)?.trim() ||
+              (lang === "zh" ? slot.fail?.en : slot.fail?.zh)?.trim() ||
+              "")
+            : "";
+          await editProgress(
+            renderMenuTemplate(failRaw || texts.myApiEmpty, varsFromContext(ctx)),
+            false,
+          );
+          console.log(
+            `TGAPI bot #${botId} my-check not applied: user ${from.id} phone=${flow.phone.slice(0, 6)}****`,
+          );
+        } else {
+          await editProgress(texts.erredPage, false);
+        }
+        ctx.session.tgapi = undefined;
+        ctx.session.tgapiPendingSlot = undefined;
+        return;
+      }
+
       // APP 参数：键盘「设置Title/设置Description/设置平台」预配置 > 管理端默认；
       // shortname 由 title 派生（my.telegram.org 要求字母开头 5-32 位）
       const prefTitle = ctx.session.tgapiPrefTitle?.trim() ?? "";
@@ -856,6 +967,8 @@ export async function registerTgApiHandlers(
       // 原实现：抓取现有 APP → 无则按参数创建 → 再抓取（stars have failed us 兜底）
       let scraped: TgOrgScrapeResult | null = null;
       let createError = "";
+      // 区分「本次新建」（走 create）与「该号码已申请过」（抓取直接命中现有 APP）
+      let wasCreated = false;
       try {
         const fetched = await getTgApiApp(login.cookie, login.transport);
         scraped = fetched.result;
@@ -875,6 +988,7 @@ export async function registerTgApiHandlers(
             appDescription: effectiveDescription,
           }, login.transport);
           scraped = created.result;
+          wasCreated = true;
           console.log(
             `TGAPI bot #${botId} app created: user ${from.id} title="${effectiveTitle}" ` +
               `shortname=${effectiveShortName} platform=${effectivePlatform} transport=${created.transport.mode}`,
@@ -901,10 +1015,15 @@ export async function registerTgApiHandlers(
         const unlockConsumed = ctx.session.tgapi?.pendingRelock === true
           ? await consumeTgApiUnlock(botId, BigInt(from.id))
           : false;
-        // 唯一成功消息 = 固定四行；不附加 footer / 成功模板。
-        await editProgress(buildAppResultHTML(flow.phone, scraped.info), true);
+        // 唯一成功消息 = 固定四行（首行按「本次新建 / 已申请过」区分）；不附加 footer / 成功模板。
+        await editProgress(
+          wasCreated
+            ? buildAppResultHTML(flow.phone, scraped.info)
+            : buildAlreadyAppliedHTML(flow.phone, scraped.info),
+          true,
+        );
         console.log(
-          `TGAPI bot #${botId} app credentials delivered: user ${from.id} app_id=${scraped.info.appId} unlock_consumed=${unlockConsumed}`,
+          `TGAPI bot #${botId} app credentials delivered: user ${from.id} app_id=${scraped.info.appId} was_created=${wasCreated} unlock_consumed=${unlockConsumed}`,
         );
       } else {
         const kind = classifyTgApiFlowError(createError);

@@ -2,6 +2,7 @@ import {
   listBots,
   listBotCommands,
   listGroupSettings,
+  listTgApiGateBans,
   listTgApiUnlocks,
   listVerificationMethods,
 } from "@/database/operations";
@@ -104,6 +105,9 @@ export default async function TgApiPage({
     ? tgapiBots.find((bot) => String(bot.id) === selectedBotId) ?? null
     : null;
   const unlocks = selectedBot ? await listTgApiUnlocks(selectedBot.id) : [];
+  // v4.0.6 风控台账（打开列表即懒判定到期 → status='expired'，与需求口径一致）
+  const gateBans = selectedBot ? await listTgApiGateBans(selectedBot.id) : [];
+  const nowMs = Date.now();
 
   return (
     <TgApiPageClient
@@ -143,6 +147,23 @@ export default async function TgApiPage({
                 mode: unlock.mode,
                 time: formatBeijingDateTimeMinute(unlock.updatedTime),
                 deleted: unlock.deletedTime !== null,
+              })),
+              gateBans: gateBans.map((ban) => ({
+                id: String(ban.id),
+                userId: String(ban.userId),
+                username: ban.username ?? null,
+                status: ban.status,
+                remainingMinutes:
+                  ban.status === "active" && ban.bannedUntil
+                    ? Math.max(
+                        1,
+                        Math.ceil((new Date(ban.bannedUntil).getTime() - nowMs) / 60000),
+                      )
+                    : null,
+                time: formatBeijingDateTimeMinute(ban.bannedAt ? new Date(ban.bannedAt) : ban.updatedTime),
+                untilTime: formatBeijingDateTimeMinute(
+                  ban.bannedUntil ? new Date(ban.bannedUntil) : null,
+                ),
               })),
             }
           : null

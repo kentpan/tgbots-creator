@@ -36,6 +36,7 @@ import {
 import { isTgApiGateConfigured, checkTgApiGateMethod } from "@/bot/tgapi-gate";
 import { parseCodeApiConfig } from "@/services/external-verify";
 import { parseBotFeatureConfig } from "@/services/bot-feature-config";
+import { formatBeijingDateTime } from "@/utils/datetime";
 import type { CustomKeyboardButton } from "@/services/custom-keyboard";
 
 /** 检测节点计划项（点击「机器人检测」时先行展示的全部关键节点） */
@@ -226,8 +227,11 @@ export async function runBotCheckNode(
       const lastError = (res.result?.last_error_message ?? "").trim();
       const pending = res.result?.pending_update_count ?? 0;
       if (lastError) {
-        const dateText = res.result?.last_error_date ? new Date(res.result.last_error_date * 1000).toLocaleString("zh-CN") : "未知时间";
-        return { key, label, ok: false, ms, detail: "", error: `Telegram 投递失败（${dateText}）：${lastError}${pending > 0 ? `；积压 ${pending} 条未投递` : ""}`, suggestion: "常见原因：回调地址 HTTPS 不可达 / 密钥校验 401 / 处理超时。修复服务可达性后重新部署；部署成功后再跑一次本检测确认。" };
+        // 统一北京时间（Asia/Shanghai）：此前 toLocaleString 跟随服务器时区（Edge=UTC）展示错误
+        const errorTime = res.result?.last_error_date
+          ? formatBeijingDateTime(new Date(res.result.last_error_date * 1000))
+          : "未知时间";
+        return { key, label, ok: false, ms, detail: "", error: `Telegram 投递失败（${errorTime}）：${lastError}${pending > 0 ? `；积压 ${pending} 条未投递` : ""}`, suggestion: "常见原因：回调地址 HTTPS 不可达 / 密钥校验 401 / 处理超时。修复服务可达性后重新部署；部署成功后再跑一次本检测确认。" };
       }
       return { key, label, ok: true, ms, detail: pending > 0 ? `投递正常（积压 ${pending} 条待投递）` : "投递正常：无投递错误、无积压" };
     } catch (error) {

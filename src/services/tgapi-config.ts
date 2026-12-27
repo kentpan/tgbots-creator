@@ -242,6 +242,10 @@ export interface TgApiSystemTexts {
   languageHelp: (current: string) => string;
   titleInvalid: string;
   descriptionInvalid: string;
+  /** v4.0.6 连续 3 次核验失败触发风控时的唯一文案（触发当下） */
+  gateBanTriggered: string;
+  /** v4.0.6 风控中再次尝试验证的提示（minutes = 剩余分钟，向上取整） */
+  gateBanActive: (minutes: number) => string;
 }
 
 export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
@@ -267,6 +271,8 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
       `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
     titleInvalid: "APP 名称不合法：请输入 1-32 个字符。",
     descriptionInvalid: "APP 描述不合法：请输入 1-200 个字符。",
+    gateBanTriggered: "⚠️ 连续 3 次验证失败，请 30 分钟后再试。",
+    gateBanActive: (minutes) => `⚠️ 验证失败次数过多，请约 ${minutes} 分钟后再试。`,
   },
   en: {
     networkRetry: "🌐 Network fluctuation, retrying...",
@@ -300,6 +306,10 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
       "Invalid App title: please send 1-32 characters.",
     descriptionInvalid:
       "Invalid App description: please send 1-200 characters.",
+    gateBanTriggered:
+      "⚠️ Verification failed 3 times in a row. Please try again in 30 minutes.",
+    gateBanActive: (minutes) =>
+      `⚠️ Too many failed attempts. Please try again in about ${minutes} minutes.`,
   },
 };
 

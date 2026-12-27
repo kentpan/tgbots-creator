@@ -3106,6 +3106,155 @@ export async function consumeTgApiUnlock(botId: bigint, userId: bigint): Promise
 }
 
 // ---------------------------------------------------------------------------
+// TGAPI 门禁风控台账（v4.0.6）— 连续 3 次核验失败 → 封禁 30 分钟
+// 无定时任务：过期状态懒判定（用户再次验证时 / 管理后台打开列表时改写）。
+// 时间口径与全站一致：dateText = UTC ISO 存储，展示层用 formatBeijingDateTime*。
+// ---------------------------------------------------------------------------
+
+export interface TgApiGateBanRow {
+  id: bigint;
+  botId: bigint;
+  userId: bigint;
+  username: string | null;
+  /** 连续核验失败计数（成功验证清行；触发封禁后不再累计） */
+  failCount: number;
+  /** 封禁到期时间（UTC ISO 文本口径）；NULL=未封禁（仅累计中） */
+  bannedUntil: string | null;
+  /** 封禁触发时间（UTC ISO 文本口径）；管理后台展示用 */
+  bannedAt: string | null;
+  /** active=风控中 / expired=已过期（懒判定改写）/ lifted=管理员解除 */
+  status: string;
+  createdTime: Date;
+  updatedTime: Date;
+}
+
+function mapTgApiGateBan(row: Record<string, unknown>): TgApiGateBanRow {
+  return {
+    id: toBigInt(row.id),
+    botId: toBigInt(row.bot_id),
+    userId: toBigInt(row.user_id),
+    username: (row.username as string | null) ?? null,
+    failCount: toNumber(row.fail_count),
+    bannedUntil: (row.banned_until as string | null) ?? null,
+    bannedAt: (row.banned_at as string | null) ?? null,
+    status: (row.status as string) ?? "active",
+    createdTime: toDate(row.created_time),
+    updatedTime: toDate(row.updated_time),
+  };
+}
+
+/** 风控剩余毫秒（bannedUntil 为 UTC ISO；now 缺省取当前时间） */
+function gateBanRemainingMs(bannedUntil: string, now = Date.now()): number {
+  return new Date(bannedUntil).getTime() - now;
+}
+
+/**
+ * 查询用户当前是否处于风控中（懒判定：命中 active 且已到期的行先改写为 expired）。
+ * 返回 banned=true 时 remainingMinutes 为向上取整的剩余分钟数。
+ */
+export async function getTgApiGateBanState(
+  botId: bigint,
+  userId: bigint,
+): Promise<{ banned: boolean; remainingMinutes: number }> {
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT * FROM tgapi_gate_bans WHERE bot_id = ? AND user_id = ?`,
+    [Number(botId), Number(userId)],
+  );
+  if (!row) return { banned: false, remainingMinutes: 0 };
+  const ban = mapTgApiGateBan(row);
+  if (!ban.bannedUntil || ban.status !== "active") return { banned: false, remainingMinutes: 0 };
+  const remainingMs = gateBanRemainingMs(ban.bannedUntil);
+  if (remainingMs <= 0) {
+    // 懒判定：封禁已到期 → 改写状态（仅在用户再次验证此入口触发）
+    await executeRun(
+      `UPDATE tgapi_gate_bans SET status = 'expired', fail_count = 0, updated_time = ? WHERE id = ? AND status = 'active'`,
+      [dateText(new Date()), Number(ban.id)],
+    );
+    return { banned: false, remainingMinutes: 0 };
+  }
+  return { banned: true, remainingMinutes: Math.ceil(remainingMs / 60000) };
+}
+
+/**
+ * 记录一次门禁核验失败（网络错误不计入，调用方保证）：
+ * 连续计数（已有封禁历史的行重新从 1 计）；达到 3 次 → 封禁 30 分钟。
+ * 返回 banned=true 表示本次失败恰好触发封禁。
+ */
+export async function recordTgApiGateFail(
+  botId: bigint,
+  userId: bigint,
+  username: string | null,
+): Promise<boolean> {
+  const now = dateText(new Date());
+  await executeRun(
+    `INSERT INTO tgapi_gate_bans (bot_id, user_id, username, fail_count, status, created_time, updated_time)
+     VALUES (?, ?, ?, 1, 'watching', ?, ?)
+     ON CONFLICT(bot_id, user_id) DO UPDATE SET
+       username = excluded.username,
+       fail_count = CASE WHEN tgapi_gate_bans.banned_until IS NULL THEN tgapi_gate_bans.fail_count + 1 ELSE 1 END,
+       updated_time = excluded.updated_time`,
+    [Number(botId), Number(userId), username ?? null, now, now],
+  );
+  const row = await queryOne<Record<string, unknown>>(
+    `SELECT * FROM tgapi_gate_bans WHERE bot_id = ? AND user_id = ?`,
+    [Number(botId), Number(userId)],
+  );
+  if (!row) return false;
+  const ban = mapTgApiGateBan(row);
+  if (ban.failCount < GATE_BAN_FAIL_LIMIT) return false;
+  const nowDate = new Date();
+  const bannedUntil = new Date(nowDate.getTime() + GATE_BAN_DURATION_MINUTES * 60000).toISOString();
+  await executeRun(
+    `UPDATE tgapi_gate_bans SET banned_until = ?, banned_at = ?, status = 'active', updated_time = ? WHERE id = ?`,
+    [bannedUntil, nowDate.toISOString(), now, Number(ban.id)],
+  );
+  console.log(
+    `TGAPI gate ban #${botId}: user ${userId} banned for ${GATE_BAN_DURATION_MINUTES} minutes after ${GATE_BAN_FAIL_LIMIT} consecutive failures (until ${bannedUntil})`,
+  );
+  return true;
+}
+
+/** 连续核验失败封禁阈值（3 次输错即封禁） */
+export const GATE_BAN_FAIL_LIMIT = 3;
+
+/** 风控时长（分钟） */
+export const GATE_BAN_DURATION_MINUTES = 30;
+
+/** 核验成功：清除该用户的风控累计（物理删除累计行；封禁历史行不会出现在成功路径） */
+export async function clearTgApiGateFails(botId: bigint, userId: bigint): Promise<void> {
+  await executeRun(
+    `DELETE FROM tgapi_gate_bans WHERE bot_id = ? AND user_id = ? AND banned_until IS NULL`,
+    [Number(botId), Number(userId)],
+  );
+}
+
+/** 管理端「解除风控」：active → lifted（到期时间保留作历史，计数清零） */
+export async function liftTgApiGateBan(id: bigint): Promise<boolean> {
+  const result = await executeRun(
+    `UPDATE tgapi_gate_bans SET status = 'lifted', fail_count = 0, updated_time = ? WHERE id = ? AND status = 'active'`,
+    [dateText(new Date()), Number(id)],
+  );
+  return result.changes > 0;
+}
+
+/**
+ * 列出某机器人的风控台账（仅含触发过封禁的行；懒判定：打开列表即把到期行改写 expired
+ * —— 与「管理后台点击解锁用户按钮显示列表时判断」的需求口径一致）。
+ */
+export async function listTgApiGateBans(botId: bigint): Promise<TgApiGateBanRow[]> {
+  await executeRun(
+    `UPDATE tgapi_gate_bans SET status = 'expired', fail_count = 0, updated_time = ?
+     WHERE bot_id = ? AND status = 'active' AND banned_until IS NOT NULL AND banned_until <= ?`,
+    [dateText(new Date()), Number(botId), dateText(new Date())],
+  );
+  const rows = await queryAll<Record<string, unknown>>(
+    `SELECT * FROM tgapi_gate_bans WHERE bot_id = ? AND banned_until IS NOT NULL ORDER BY id DESC`,
+    [Number(botId)],
+  );
+  return rows.map(mapTgApiGateBan);
+}
+
+// ---------------------------------------------------------------------------
 // TGAPI申请（v2.1.16）— 机器人用户台账（最新菜单消息 id + 已创建 APP 结果）
 // ---------------------------------------------------------------------------
 

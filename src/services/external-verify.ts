@@ -307,17 +307,21 @@ export async function verifyCodeExternally(
   }
 
   if (response.status !== config.success_status) {
-    // 兼容 error / msg / message 等常见错误字段，把外部 API 的失败原因透传给用户
+    // 兼容 error / msg / message 等常见错误字段。v4.0.6 起用户侧只回中性固定文案，
+    // 上游原始原因（可能含「卡密不存在/已被使用」等内部口径）仅进服务端日志。
     const apiError =
       payload && typeof payload === "object"
         ? (["error", "msg", "message"]
             .map((key) => (payload as Record<string, unknown>)[key])
             .find((value) => typeof value === "string" && value.trim()) as string | undefined)?.trim() ?? ""
         : "";
+    console.error(
+      `verifyCodeExternally rejected (HTTP ${response.status}): upstream reason=${apiError || "(none)"}`,
+    );
     return {
       ok: false,
       networkError: false,
-      message: apiError ? `核验未通过：${apiError}` : `验证接口返回状态码 ${response.status}`,
+      message: "核验未通过：验证码无效",
     };
   }
 
@@ -331,18 +335,21 @@ export async function verifyCodeExternally(
     }
     const expected = (config.success_value ?? "true").toLowerCase();
     if (String(actual).trim().toLowerCase() !== expected) {
-      // HTTP 200 但判定字段不匹配（如 { success: false, msg: "验证失败: 卡密不存在" }），
-      // 透传外部 API 的 msg/error/message 失败原因，与 401/403/429 路径保持一致
+      // HTTP 200 但判定字段不匹配（如 { success: false, msg: "验证失败: 卡密不存在" }）。
+      // v4.0.6 起用户侧统一中性文案（不区分卡密不存在/已被使用），上游原始原因仅进服务端日志。
       const apiReason =
         payload && typeof payload === "object"
           ? (["msg", "message", "error"]
               .map((key) => (payload as Record<string, unknown>)[key])
               .find((value) => typeof value === "string" && value.trim()) as string | undefined)?.trim() ?? ""
           : "";
+      console.error(
+        `verifyCodeExternally rejected: success field mismatch; upstream reason=${apiReason || "(none)"}`,
+      );
       return {
         ok: false,
         networkError: false,
-        message: apiReason ? `核验未通过：${apiReason}` : "验证码校验未通过",
+        message: "核验未通过：验证码无效",
       };
     }
     return { ok: true, networkError: false, message: "验证成功" };

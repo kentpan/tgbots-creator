@@ -302,6 +302,18 @@ CREATE TABLE "tgapi_bot_users" (
       "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+CREATE TABLE "tgapi_gate_bans" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "bot_id" INTEGER NOT NULL,
+      "user_id" BIGINT NOT NULL,
+      "username" TEXT,
+      "fail_count" INTEGER NOT NULL DEFAULT 0,
+      "banned_until" TEXT,
+      "banned_at" TEXT,
+      "status" TEXT NOT NULL DEFAULT 'active',
+      "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
 CREATE TABLE "api_logs" (
         "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
         "category" TEXT NOT NULL,
@@ -354,6 +366,7 @@ CREATE UNIQUE INDEX "join_requests_verification_token_key" ON "join_requests"("v
 CREATE UNIQUE INDEX "permissions_code_key" ON "permissions"("code");
 CREATE UNIQUE INDEX "roles_code_key" ON "roles"("code");
 CREATE UNIQUE INDEX "tgapi_bot_users_bot_user_key" ON "tgapi_bot_users"("bot_id", "user_id");
+CREATE UNIQUE INDEX "tgapi_gate_bans_bot_user_key" ON "tgapi_gate_bans"("bot_id", "user_id");
 CREATE UNIQUE INDEX "tgapi_unlocks_bot_user_key" ON "tgapi_unlocks"("bot_id", "user_id");
 CREATE UNIQUE INDEX "user_stats_user_id_key" ON "user_stats"("user_id");
 CREATE UNIQUE INDEX "verification_methods_name_key" ON "verification_methods"("name");

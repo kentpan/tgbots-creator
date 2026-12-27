@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Check, Clock, Copy, Link2, Loader2, Pencil, Plus, Users } from "lucide-react";
+import { formatBeijingDateTime } from "@/utils/datetime";
 
 /** 台账链接条目（GET /api/admin/telegram/invite-links 返回结构） */
 interface InviteLinkEntry {
@@ -46,7 +47,8 @@ const MEMBER_LIMIT_OPTIONS: { label: string; value: number | null }[] = [
 function formatExpire(iso: string | null | undefined): string {
   if (!iso) return "不限时长";
   const date = new Date(iso);
-  return `至 ${date.toLocaleString()}`;
+  // 统一北京时间（Asia/Shanghai）：此前用浏览器本地时区 toLocaleString，非 +8 环境展示错误
+  return `至 ${formatBeijingDateTime(date)}`;
 }
 
 function tagClass(active: boolean): string {
@@ -426,7 +428,9 @@ export function GroupInviteLinkButton({
                       ) : (
                         <div className="mt-2 flex items-center justify-between gap-2">
                           <span className="min-w-0 flex-1 truncate text-[11px] text-[#8e8e93]">
-                            {entry.created_time ? new Date(entry.created_time).toLocaleString() : ""}
+                            {entry.created_time
+                              ? formatBeijingDateTime(new Date(entry.created_time))
+                              : ""}
                           </span>
                           <div className="flex shrink-0 items-center gap-1.5">
                             <button

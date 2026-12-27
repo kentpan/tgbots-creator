@@ -7,6 +7,7 @@ import {
   deleteBotRecord,
   deleteTgApiUnlock,
   getBot,
+  liftTgApiGateBan,
   listVerificationMethods,
   updateBotRecord,
   createBotRecord,
@@ -410,6 +411,26 @@ export async function revokeTgApiUnlockAction(formData: FormData): Promise<void>
   });
   revalidatePath("/admin/tgapi");
   const back: Record<string, string> = { saved: "revoked" };
+  if (botIdRaw && /^\d+$/.test(botIdRaw)) {
+    back.bot = botIdRaw;
+  }
+  redirect(tgapiPath(back));
+}
+
+/** v4.0.6 解除风控：封禁中的用户立即可重新验证（仅 active 行可解除） */
+export async function liftTgApiGateBanAction(formData: FormData): Promise<void> {
+  const admin = await requirePermission("tgapi:manage");
+  const idRaw = String(formData.get("id") ?? "").trim();
+  const botIdRaw = String(formData.get("bot_id") ?? "").trim();
+  if (!idRaw || !/^\d+$/.test(idRaw)) redirect(tgapiPath({ error: "invalid-id" }));
+  await liftTgApiGateBan(BigInt(idRaw));
+  await logOperation(admin, {
+    action: "解除TGAPI门禁风控",
+    target: `风控记录 #${idRaw}（机器人 #${botIdRaw || "?"}）`,
+    headers: await headers(),
+  });
+  revalidatePath("/admin/tgapi");
+  const back: Record<string, string> = { saved: "lifted" };
   if (botIdRaw && /^\d+$/.test(botIdRaw)) {
     back.bot = botIdRaw;
   }

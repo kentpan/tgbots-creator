@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { opsFetch } from "@/lib/remote-ops";
+import { formatBeijingDateTime } from "@/utils/datetime";
 import {
   Check,
   ChevronRight,
@@ -2894,7 +2895,7 @@ export function TgAppSimulator({
                                 <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[11px] font-medium text-[#5e5e63]">
                                   <Clock className="mr-0.5 inline h-3 w-3" />
                                   {entry.expire_date
-                                    ? `至 ${new Date(entry.expire_date).toLocaleString()}`
+                                    ? `至 ${formatBeijingDateTime(new Date(entry.expire_date))}`
                                     : "不限时长"}
                                 </span>
                                 <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[11px] font-medium text-[#5e5e63]">

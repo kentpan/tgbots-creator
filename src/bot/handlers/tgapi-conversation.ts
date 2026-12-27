@@ -51,15 +51,19 @@ import {
 import type { TgapiAlreadyApplied } from "@/services/tgapi-proxy";
 import {
   briefError,
+  buildAlreadyAppliedHTML,
   buildAppResultHTML,
   classifyTgApiFlowError,
   extractPhoneNumber,
   extractTgWebLoginCode,
 } from "@/services/tgapi-flow-text";
 import {
+  checkTgApiGateBan,
   checkTgApiGateMethod,
+  clearTgApiGateBanFails,
   isTgApiGateConfigured,
   persistTgApiUnlock,
+  recordTgApiGateFailAndBan,
   sendTgApiStarsInvoice,
   verifyTgApiUnlockCode,
 } from "../tgapi-gate";
@@ -472,23 +476,26 @@ async function tgapiMainFlow(
     inline_keyboard: [[{ text: texts().gateButton, callback_data: TGAPI_GATE_CALLBACK }]],
   };
 
-  /** captcha 单次尝试：完整前置检查 + 真实外部核验 + 落库回读（返回 true = 解锁成功） */
+  /**
+   * captcha 单次尝试：完整前置检查 + 真实外部核验 + 落库回读。
+   * 返回 "done"=解锁成功 / "retry"=失败可重试（计入连续失败数）/ "banned"=本次失败触发风控。
+   */
   const attemptCaptchaUnlock = async (
     evt: FlowCtx,
     code: string,
-  ): Promise<boolean> => {
+  ): Promise<"done" | "retry" | "banned"> => {
     const check = await conversation.external(() => checkTgApiGateMethod(gateDeps));
     if (check.kind === "method-missing") {
       await evt.reply(sys().methodMissing);
-      return false;
+      return "retry";
     }
     if (check.kind === "method-unavailable") {
       await evt.reply(sys().methodUnavailable);
-      return false;
+      return "retry";
     }
     if (check.kind === "method-config-invalid") {
       await evt.reply(sys().methodConfigInvalid);
-      return false;
+      return "retry";
     }
     const result = await conversation.external(() =>
       verifyTgApiUnlockCode(
@@ -503,27 +510,60 @@ async function tgapiMainFlow(
       ),
     );
     if (!result.ok) {
-      await evt.reply(
-        result.networkError
-          ? `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys().unlockNetworkRetry}`
-          : result.message,
+      if (result.networkError) {
+        // 网络故障不计入用户尝试次数（外部核验语义保证未到达服务端）
+        await evt.reply(
+          `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys().unlockNetworkRetry}`,
+        );
+        return "retry";
+      }
+      // v4.0.6 风控硬控：核验失败计入连续失败数，3 次 → 封禁 30 分钟
+      const banned = await conversation.external(() =>
+        recordTgApiGateFailAndBan(gateDeps, userId, from.username ?? null),
       );
-      return false;
+      await evt.reply(banned ? sys().gateBanTriggered : result.message);
+      return banned ? "banned" : "retry";
     }
     const persisted = await conversation.external(() =>
       persistTgApiUnlock(gateDeps, userId, from.username ?? null, "captcha"),
     );
     if (!persisted) {
       await evt.reply(sys().unlockPersistFail);
-      return false;
+      return "retry";
     }
-    return true;
+    // 解锁成功：清除风控连续失败累计
+    await conversation.external(() => clearTgApiGateBanFails(gateDeps, userId));
+    return "done";
   };
 
   const runGateStep = async (entry: FlowCtx): Promise<StepResult> => {
+    if (cfg.unlockMode === "captcha") {
+      // v4.0.6 风控硬控：封禁中的用户不进入验证流程（/start 可重入；到期懒判定放行）
+      const ban = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
+      if (ban.banned) {
+        await entry.reply(sys().gateBanActive(ban.remainingMinutes));
+        while (true) {
+          const evt = await conversation.wait();
+          lang = langOf(evt);
+          if (isRestart(evt)) return "restart";
+          const stillBanned = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
+          if (!stillBanned.banned) {
+            // 封禁到期（懒判定已改写 expired）：回落正常验证流程
+            break;
+          }
+          await evt.reply(sys().gateBanActive(stillBanned.remainingMinutes));
+        }
+      }
+    }
     await entry.reply(texts().unlockPrompt, { reply_markup: gateMarkup });
     if (cfg.unlockMode === "captcha") {
       while (true) {
+        // 每次受理验证码前先过风控（封禁中不接受验证码输入）
+        const ban = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
+        if (ban.banned) {
+          await entry.reply(sys().gateBanActive(ban.remainingMinutes));
+          continue;
+        }
         const evt = await conversation.wait();
         lang = langOf(evt);
         if (isRestart(evt)) return "restart";
@@ -540,7 +580,12 @@ async function tgapiMainFlow(
           continue;
         }
         // 宽松通道：任意文本直接作为解锁验证码核验（与内嵌按钮模式一致）
-        if (await attemptCaptchaUnlock(evt, code)) return "done";
+        const outcome = await attemptCaptchaUnlock(evt, code);
+        if (outcome === "done") return "done";
+        if (outcome === "banned") {
+          // 触发封禁：回到循环顶部进入风控等待（下一条消息收到剩余时间提示）
+          continue;
+        }
       }
     }
     // stars 模式：点击按钮 → 发票在对话内发送，支付回调由对话受理（pre_checkout 必须应答）
@@ -696,7 +741,7 @@ async function tgapiMainFlow(
             appHash: a.apiHash,
           });
         });
-        await entry.reply(buildAppResultHTML(a.phone, {
+        await entry.reply(buildAlreadyAppliedHTML(a.phone, {
           appId: a.apiId,
           apiHash: a.apiHash,
           testConfiguration: { ip: "", dc: "" },
@@ -715,7 +760,9 @@ async function tgapiMainFlow(
     const applyTransport = sentCode.transport;
     await ctx.reply(texts().afterRecvdCode, {
       parse_mode: "HTML",
-      reply_markup: { keyboard: [[]], remove_keyboard: true },
+      // 必须是纯 ReplyKeyboardRemove：同时传 keyboard 字段会被 Telegram 按
+      // ReplyKeyboardMarkup 解析，remove_keyboard 被忽略，「取消」键盘残留不消失。
+      reply_markup: { remove_keyboard: true },
     });
 
     /**
@@ -751,14 +798,14 @@ async function tgapiMainFlow(
     const { evt: codeEvt, code: providedCode } = codeInput;
 
     const progress = await codeEvt.reply(texts().beforeSuccLogin);
+    // editMessageText 只接受 inline keyboard，绝不能挂 reply keyboard（mainMarkup）：
+    // 传了必然 400 "inline keyboard expected"，对话随之中断，用户停留在「正在提交」。
     const editProgress = async (
       text: string,
       parseHtml: boolean,
-      replyMarkup?: unknown,
     ): Promise<void> => {
       await codeEvt.api.editMessageText(chatId, progress.message_id, text, {
         ...(parseHtml ? { parse_mode: "HTML" } : {}),
-        ...(replyMarkup ? { reply_markup: replyMarkup as never } : {}),
         link_preview_options: { is_disabled: true },
       });
     };
@@ -775,6 +822,8 @@ async function tgapiMainFlow(
       console.log(
         `TGAPI bot #${botId} conversation login rejected: user ${from.id} kind=${kind} reason=${login.error.slice(0, 120)}`,
       );
+      // 键盘已随发码移除：流程结束必须恢复主键盘，否则用户被困在无键盘状态
+      await sendMenu(ctx);
       return "done";
     }
 
@@ -783,7 +832,11 @@ async function tgapiMainFlow(
     let scraped = fetched?.result ?? null;
     let activeTransport = fetched?.transport ?? login.transport;
     const existingAppHash = scraped && !scraped.ok ? scraped.appHash : "";
+    // 区分「本次新建」（走 create）与「该号码已申请过」（抓取直接命中现有 APP），
+    // 两种结局首行标识不同（🎉 创建成功 / ⚠️ 已申请过）
+    let wasCreated = false;
     if (existingAppHash) {
+      wasCreated = true;
       const created = await conversation.external(() =>
         createTgApiAppSafe({
           phone,
@@ -827,10 +880,23 @@ async function tgapiMainFlow(
       const unlockConsumed = relock
         ? await conversation.external(() => consumeTgApiUnlock(botId, userId))
         : false;
-      // 唯一成功消息 = 固定四行；主键盘直接挂在这条消息上，不再追加 start/模板消息。
-      await editProgress(buildAppResultHTML(phone, info), true, mainMarkup);
+      // 唯一成功消息 = 固定四行（首行按「本次新建 / 已申请过」区分）；主键盘必须
+      // 随新消息发送：editMessageText 不接受 reply keyboard（400 inline keyboard
+      // expected），所以删除进度消息后以新消息重发结果并挂主键盘。
+      const resultHTML = wasCreated
+        ? buildAppResultHTML(phone, info)
+        : buildAlreadyAppliedHTML(phone, info);
+      try {
+        await codeEvt.api.deleteMessage(chatId, progress.message_id);
+      } catch (error) {
+        console.error(
+          `TGAPI bot #${botId} delete progress message failed: user ${from.id} message_id=${progress.message_id}:`,
+          error,
+        );
+      }
+      await codeEvt.reply(resultHTML, { parse_mode: "HTML", reply_markup: mainMarkup });
       console.log(
-        `TGAPI bot #${botId} conversation app credentials delivered: user ${from.id} app_id=${info.appId} unlock_consumed=${unlockConsumed}`,
+        `TGAPI bot #${botId} conversation app credentials delivered: user ${from.id} app_id=${info.appId} was_created=${wasCreated} unlock_consumed=${unlockConsumed}`,
       );
     } else {
       // 抓取/创建失败只更新进度消息一次，避免再次发送相同失败提示。
@@ -840,6 +906,8 @@ async function tgapiMainFlow(
         error: "my.telegram.org APP 抓取/创建失败",
       });
       await editProgress(failureText, Boolean(failRaw));
+      // 键盘已随发码移除：流程结束必须恢复主键盘
+      await sendMenu(ctx);
     }
     return "done";
   };
@@ -883,6 +951,12 @@ async function tgapiMainFlow(
       if (isRestart(evt)) {
         showMenu = true;
         continue outer;
+      }
+      // 「取消」键盘按钮（手机号输入等阶段残留）：点击后恢复主键盘，
+      // 不能落进 unknownInputHint 让旧键盘一直挂着
+      if (text === texts().cancelLabel) {
+        await sendMenu(evt);
+        continue;
       }
 
       const contact = evt.msg?.contact;
@@ -962,22 +1036,146 @@ async function tgapiMainFlow(
         case "my": {
           const botUser = await conversation.external(async () => {
             const row = await getTgApiBotUser(botId, userId);
-            return row ? { appPhone: row.appPhone, appId: row.appId, appHash: row.appHash } : null;
+            return row
+              ? { appPhone: row.appPhone, appId: row.appId, appHash: row.appHash }
+              : null;
           });
-          if (!botUser?.appId) {
+          if (!botUser?.appPhone) {
+            // 没有任何已申请记录（连手机号都没有）：无从检测，直接回未申请提示
             await replyTemplate(evt, action?.tgapi_fail, texts().myApiEmpty);
             break;
           }
-          await replyTemplate(
-            evt,
-            action?.tgapi_success,
-            texts().myApiResult,
-            {
-              phone: botUser.appPhone ?? "-",
-              api_id: botUser.appId,
-              api_hash: botUser.appHash ?? "-",
-            },
-          );
+          // v4.0.6 我的API 实时检测：用已存手机号真实登录 my.telegram.org 判定是否已申请。
+          // 发码阶段代理通道可直接返回 already_applied；直连通道发码成功只说明号码有效，
+          // 是否已申请必须登录后抓取 /apps 才能判定 —— 因此发码成功后统一进入验证码等待。
+          const phone = botUser.appPhone;
+          const sent = await conversation.external(() => requestTgCodeGetRandomHashSafe(phone));
+          if (sent.ok && sent.alreadyApplied) {
+            const a = sent.alreadyApplied;
+            await conversation.external(async () => {
+              await saveTgApiBotUser({
+                botId,
+                userId,
+                appPhone: a.phone,
+                appId: a.apiId,
+                appHash: a.apiHash,
+              });
+            });
+            await evt.reply(buildAlreadyAppliedHTML(a.phone, {
+              appId: a.apiId,
+              apiHash: a.apiHash,
+              testConfiguration: { ip: "", dc: "" },
+              productionConfiguration: { ip: "", dc: "" },
+            }), { parse_mode: "HTML", reply_markup: mainMarkup });
+            break;
+          }
+          if (!sent.ok) {
+            const kind = classifyTgApiFlowError(sent.error);
+            if (kind === "phone-invalid") {
+              // 存量手机号本身无效：按未申请处理并引导创建
+              await replyTemplate(evt, action?.tgapi_fail, texts().myApiEmpty);
+            } else {
+              await evt.reply(
+                kind === "rate-limited" ? sys().requestCodeRejected24h : sys().requestLoginCodeFail(),
+              );
+              await sendMenu(evt);
+            }
+            break;
+          }
+          await evt.reply(texts().afterRecvdCode, {
+            parse_mode: "HTML",
+            // 必须是纯 ReplyKeyboardRemove（同创建流程）：keyboard 字段并存会被
+            // Telegram 按 ReplyKeyboardMarkup 解析，remove_keyboard 被忽略
+            reply_markup: { remove_keyboard: true },
+          });
+          let myHandled = false;
+          while (!myHandled) {
+            const codeEvt = await conversation.wait();
+            lang = langOf(codeEvt);
+            if (isRestart(codeEvt)) {
+              showMenu = true;
+              continue outer;
+            }
+            const codeRaw = (codeEvt.msg?.text ?? "").trim();
+            if (codeRaw === texts().cancelLabel) {
+              await sendMenu(codeEvt);
+              break;
+            }
+            const extracted = extractTgWebLoginCode(
+              codeEvt.msg?.text ?? "",
+              codeEvt.msg?.entities ?? codeEvt.msg?.caption_entities,
+            );
+            if (!extracted) {
+              await codeEvt.reply(texts().invalidCode, { parse_mode: "HTML" });
+              continue;
+            }
+            const progress = await codeEvt.reply(texts().beforeSuccLogin);
+            const editProgress = async (text: string, parseHtml: boolean): Promise<void> => {
+              await codeEvt.api.editMessageText(chatId, progress.message_id, text, {
+                ...(parseHtml ? { parse_mode: "HTML" } : {}),
+                link_preview_options: { is_disabled: true },
+              });
+            };
+            const login = await conversation.external(() =>
+              loginStepGetStelCookieSafe(phone, sent.hash, extracted, sent.transport),
+            );
+            if (!login.ok) {
+              const kind = classifyTgApiFlowError(login.error);
+              await editProgress(
+                kind === "rate-limited" ? sys().requestCodeRejected24h : texts().invalidCode,
+                false,
+              );
+              // 键盘已随发码移除：流程结束必须恢复主键盘（与创建流程一致）
+              await sendMenu(ctx);
+              myHandled = true;
+              break;
+            }
+            const fetched = await conversation.external(() =>
+              getTgApiExistingAppSafe(login.cookie, login.transport),
+            );
+            const scraped = fetched?.result ?? null;
+            const existingInfo = scraped?.ok ? scraped.info : null;
+            if (existingInfo) {
+              // 已申请：回读四行明文凭据并同步台账
+              await conversation.external(async () => {
+                await saveTgApiBotUser({
+                  botId,
+                  userId,
+                  appPhone: phone,
+                  appId: existingInfo.appId,
+                  appHash: existingInfo.apiHash,
+                });
+              });
+              try {
+                await codeEvt.api.deleteMessage(chatId, progress.message_id);
+              } catch (error) {
+                console.error(
+                  `TGAPI bot #${botId} my-check delete progress failed: user ${from.id} message_id=${progress.message_id}:`,
+                  error,
+                );
+              }
+              await codeEvt.reply(buildAlreadyAppliedHTML(phone, existingInfo), {
+                parse_mode: "HTML",
+                reply_markup: mainMarkup,
+              });
+            } else if (scraped && !scraped.ok && scraped.appHash) {
+              // 抓取返回创建表单 hash = 该号码在 my.telegram.org 没有 APP → 未申请
+              try {
+                await codeEvt.api.deleteMessage(chatId, progress.message_id);
+              } catch (error) {
+                console.error(
+                  `TGAPI bot #${botId} my-check delete progress failed: user ${from.id} message_id=${progress.message_id}:`,
+                  error,
+                );
+              }
+              await replyTemplate(codeEvt, action?.tgapi_fail, texts().myApiEmpty);
+              await sendMenu(ctx);
+            } else {
+              await editProgress(texts().erredPage, false);
+              await sendMenu(ctx);
+            }
+            myHandled = true;
+          }
           break;
         }
         case "platform": {

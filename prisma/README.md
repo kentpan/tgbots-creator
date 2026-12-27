@@ -35,6 +35,18 @@
     严禁写入 Token、密码、API Key、用户会话或真实用户个人数据。通用公开源码包不得携带
     生产 SQLite/全量 SQL dump；只有明确交付给数据所有者的私有升级包才可包含其数据库，
     且必须限制分发范围并提醒收件人按敏感备份保管。
+11. **未发布的升级合并为单文件。** 生成 `sql-upgrade-v<版本号>.sql` 前先检测项目已提交版本：
+    若已提交版本尚未包含上一次的升级 SQL（即上一次升级尚未发布），不得生成多个 upgrade
+    文件，须把所有尚未发布的升级内容合并进同一个 `sql-upgrade-v<当前版本号>.sql`（并删除
+    中间版本文件），版本号与 `package.json` 保持一致。合并动作本身无需再次升级版本号或
+    另建 upgrade SQL；合并后的整文件仍须满足规则 3 的幂等要求。
+12. **生成前检查未提交改动中的 upgrade SQL。** 生成 `sql-upgrade-v<版本号>.sql` 前必须先检查
+    当前代码是否有未提交改动，并确认未提交改动中是否包含 `sql-upgrade-v*.sql`；若存在未提交的
+    upgrade SQL，必须将其内容合并进最新版本号的新 upgrade SQL 中并删除旧的 upgrade SQL，
+    不得让多个未提交/未发布的 upgrade 文件并存。规则 11 与规则 12 须一并执行；合并动作本身
+    无需再次升级版本号或另建 upgrade SQL，合并后的整文件仍须满足规则 3 的幂等要求。
+
+## 发版记录
 
 ## v2.3.3
 
@@ -141,3 +153,11 @@
   1. **API Key 完整显示 + 复制 + 调用统计**：列表默认脱敏（`tgak-前…后`），眼睛按钮切换完整显示、复制按钮复制完整 Key；外部接口每次调用（鉴权成功后无论成败）写入 `api_key_call_logs`（成功=发布全部成功，其余含 400/404/5xx/部分目标失败均记失败；记录 HTTP 状态码、响应时长、调用方 IP（x-forwarded-for 首段 / cf-connecting-ip / x-real-ip）、结果摘要）；管理页点击行展开统计卡（总调用/成功/失败次数、平均与最近响应时长、最近调用方 IP/时间）与最近 10 条调用明细，再次点击收起。鉴权失败（无有效 Key）不记录（无 key 归属）。
   2. **空库启动自愈（本地 dev 报错根因修复）**：`.gitignore` 排除 `prisma/*.db` → git clone / 新环境没有库文件时 `node:sqlite` 新建空库，此前启动任务直接查表报一片 `no such table`（bots / app_settings / verification_sessions…）。修复：`scripts/db-init.ts` 的建表 + 种子逻辑整体抽到 `src/database/bootstrap.ts`（fs/path 经 new Function 动态加载保证 Edge bundle 安全），`instrumentation.ts` Node 形态启动时先调 `ensureDatabaseBootstrap()` —— 检测 admin_users 表缺失（空库）即自动建表 + 种子（与 `npm run db:init` 同一管道），已初始化的库零开销直接通过；`scripts/db-init.ts` 变 CLI 薄壳（保留手动重建/修补用），`seed-builtin-commands.ts` 的 BUILTIN_COMMANDS 引用同步切换。
 - 验证：`scripts/test-migrate-v405.ts` 11 项断言全过（已就位库过滤后零 ALTER 且重放零变化 / 模拟 v4.0.4 库一步升级 key_plain + call_logs 就位 / 裸 ALTER 重复应用被拒）；`test-migrate-v404.ts` 修复副本 WAL 缺失缺陷（复制前 checkpoint 源库，同 package.mjs）后 31 项全过；空库自愈 E2E：移除库文件 → dev 启动日志出现 bootstrap 自愈（44 表 / admin / 28 权限 / 20 菜单 / 36 指令 / api_keys 已含 key_plain 列），还原业务库后 integrity ok；`db:init` / `seed:commands` CLI 回归幂等；UI 全链路实测（新建 Key → 脱敏/完整显示切换/复制 → 外部调用 404/400 落统计 → 行展开统计卡与明细 → 再次点击收起）；`npx tsc --noEmit` / ESLint / `npm run build` 通过。
+
+## v4.0.6
+
+- Schema：新增表 `tgapi_gate_bans`（TGAPI 门禁风控台账：bot_id+user_id 唯一、fail_count 连续核验失败计数、banned_until UTC ISO 封禁到期时间、status active/expired/lifted）及唯一索引 `tgapi_gate_bans_bot_user_key`；`schema.sql` 同步；`bootstrap.ts` 同步 DDL（空库自愈）。
+- 数据迁移：纯新建表，无存量数据搬迁。
+- 行为变化：门禁验证码连续 3 次核验失败（网络错误不计）→ 封禁 30 分钟（用户侧中性文案）；无定时任务 —— 过期为懒判定，仅两处改写状态：用户再次验证时（checkTgApiGateBan）与管理后台打开解锁用户列表时（listTgApiGateBans 内先 expire-due）；管理后台解锁面板新增「风控用户」表（状态 风控30分钟/已过期/已解除 + 操作栏「解除风控」）；解锁台账状态文案「有效」更名「已解锁」；门禁外部核验失败的用户侧消息统一为「核验未通过：验证码无效」（上游原始原因仅进服务端日志）。
+- 迁移文件：`prisma/sql-upgrade-v4.0.6.sql`（CREATE IF NOT EXISTS + IF NOT EXISTS 索引，SQLite 与 D1 共用，幂等可重跑）。
+- 验证：本地 SQLite 副本应用迁移两次（第二次零变化）；`npx tsc --noEmit` / ESLint 通过；门禁 3 次失败封禁 → 到期懒判定 → 手动解除全链路实测见 worklog。

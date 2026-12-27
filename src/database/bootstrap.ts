@@ -480,6 +480,24 @@ async function ensureMigrations(): Promise<void> {
   await executeRun(
     `CREATE INDEX IF NOT EXISTS "idx_tgapi_bot_users_bot" ON "tgapi_bot_users"("bot_id")`,
   );
+  // v4.0.6 TGAPI 门禁风控台账（连续 3 次验证失败 → 封禁 30 分钟；懒判定过期，无定时任务）
+  await executeRun(
+    `CREATE TABLE IF NOT EXISTS "tgapi_gate_bans" (
+      "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+      "bot_id" INTEGER NOT NULL,
+      "user_id" BIGINT NOT NULL,
+      "username" TEXT,
+      "fail_count" INTEGER NOT NULL DEFAULT 0,
+      "banned_until" TEXT,
+      "banned_at" TEXT,
+      "status" TEXT NOT NULL DEFAULT 'active',
+      "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+  );
+  await executeRun(
+    `CREATE UNIQUE INDEX IF NOT EXISTS "tgapi_gate_bans_bot_user_key" ON "tgapi_gate_bans"("bot_id", "user_id")`,
+  );
   // v4.0.2/v4.0.3 广告配置：广告本身数据（名称/富文本/媒体/置顶/调度/发布时段/价格/佣金联盟），
   // 与 prisma/schema.sql、sql-upgrade-v4.0.4.sql（v4.0.0~v4.0.3 已并入）同构；旧结构
   // （v4.0.0/4.0.1）重建与新列补齐均由 ensureAdTables 列探测兜底

@@ -1,7 +1,14 @@
 import { Router } from "@grammyjs/router";
 import type { Api } from "grammy";
 import type { BotContext } from "./context";
-import { getTgApiUnlock, getVerificationMethod, saveTgApiUnlock } from "@/database/operations";
+import {
+  clearTgApiGateFails,
+  getTgApiGateBanState,
+  getTgApiUnlock,
+  getVerificationMethod,
+  recordTgApiGateFail,
+  saveTgApiUnlock,
+} from "@/database/operations";
 import {
   parseCodeApiConfig,
   verifyCodeExternally,
@@ -146,6 +153,38 @@ export async function sendTgApiStarsInvoice(
     `TGAPI gate #${deps.botId} stars invoice sent: chat ${chatId} amount=${amount} XTR`,
   );
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// v4.0.6 门禁风控（连续 3 次核验失败 → 封禁 30 分钟；无定时任务，懒判定过期）：
+// - 封禁入口 = recordTgApiGateFailAndBan（仅核验失败、网络错误不计）；
+// - 放行判定 = checkTgApiGateBan（用户再次验证时懒判定到期并改写状态）；
+// - 成功解锁 = clearTgApiGateFails 清除累计。
+// ---------------------------------------------------------------------------
+
+/** 风控中再次验证：返回 banned + 剩余分钟（向上取整） */
+export async function checkTgApiGateBan(
+  deps: Pick<TgApiGateDeps, "botId">,
+  userId: bigint,
+): Promise<{ banned: boolean; remainingMinutes: number }> {
+  return getTgApiGateBanState(deps.botId, userId);
+}
+
+/** 记录一次核验失败（调用方必须保证网络错误不调用）；返回 true = 本次触发封禁 */
+export async function recordTgApiGateFailAndBan(
+  deps: Pick<TgApiGateDeps, "botId">,
+  userId: bigint,
+  username: string | null,
+): Promise<boolean> {
+  return recordTgApiGateFail(deps.botId, userId, username);
+}
+
+/** 核验成功后清除风控累计 */
+export async function clearTgApiGateBanFails(
+  deps: Pick<TgApiGateDeps, "botId">,
+  userId: bigint,
+): Promise<void> {
+  await clearTgApiGateFails(deps.botId, userId);
 }
 
 export interface TgApiGateRouterOptions {

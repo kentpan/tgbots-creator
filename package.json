@@ -1,6 +1,6 @@
 {
   "name": "tgbots-creator",
-  "version": "4.0.5",
+  "version": "4.0.6",
   "private": true,
   "scripts": {
     "dev": "next dev -p ${PORT:-3000}",

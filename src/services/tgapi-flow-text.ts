@@ -125,6 +125,20 @@ export function buildAppResultHTML(phone: string, info: TgAppInfo): string {
   ].join("\n");
 }
 
+/**
+ * 该号码此前已申请过 API 的返回格式（凭据全部明文展示，不脱敏）。
+ * 触发场景：my.telegram.org 抓取直接命中现有 APP（未走创建），或代理 send-code
+ * 返回 already_applied。与 buildAppResultHTML 同构，仅首行标识不同。
+ */
+export function buildAlreadyAppliedHTML(phone: string, info: TgAppInfo): string {
+  return [
+    "⚠️ 该号码已申请过API",
+    `📞 号码：${htmlEscape(phone)}`,
+    `🆔 api_id：${htmlEscape(info.appId)}`,
+    `🔑 api_hash：${htmlEscape(info.apiHash)}`,
+  ].join("\n");
+}
+
 /** TGAPI 机器人错误详情的终端截断长度（详细日志进 dev.log，用户侧截断展示） */
 export function briefError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
