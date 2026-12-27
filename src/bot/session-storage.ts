@@ -824,6 +824,7 @@ export async function buildSessionMiddleware(single?: string, namespace?: string
  */
 export async function buildConversationStorage(
   botId: bigint,
+  stateVersion?: number,
   single?: string,
 ): Promise<{ storage: unknown; detail: string } | null> {
   // 强制 d1：conversation 状态持久化是功能正确性硬需求，不能让全局
@@ -852,7 +853,10 @@ export async function buildConversationStorage(
     return null;
   }
   const adapter = resolution.adapter;
-  const prefix = `conv:${botId}:`;
+  // v4.0.6 状态版本段：对话函数控制流变更时由调用方递增版本号，旧 key 自然失联
+  // （避免新代码重放旧状态抛 "Bad replay" 导致用户消息无响应）。
+  const versionSegment = typeof stateVersion === "number" ? `f${stateVersion}:` : "";
+  const prefix = `conv:${botId}:${versionSegment}`;
   return {
     detail: resolution.detail,
     storage: {

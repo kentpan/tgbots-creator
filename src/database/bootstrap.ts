@@ -781,7 +781,7 @@ async function seedSampleMethod(): Promise<void> {
     success_status: 200,
     success_field: "valid",
     success_value: "true",
-    timeout_seconds: 10,
+    timeout_seconds: 15,
   };
   await executeRun(
     `INSERT INTO verification_methods (name, type, config, enabled, created_time, updated_time)
@@ -810,7 +810,7 @@ async function seedRadsMethod(): Promise<void> {
     success_status: 200,
     success_field: "ok",
     success_value: "true",
-    timeout_seconds: 10,
+    timeout_seconds: 15,
     rads_base_url: "http://127.0.0.1:3001",
     rads_issue_key: "ak-86f5b3bc34c3ed383035e40603e159",
     rads_script_id: 2,

@@ -23,7 +23,7 @@ import { logApi } from "@/lib/api-log";
  */
 
 const MY_TELEGRAM_ORG_ORIGIN = "https://my.telegram.org";
-const REQUEST_TIMEOUT_MS = 30000;
+const REQUEST_TIMEOUT_MS = 15000;
 
 /**
  * send_password 已知错误码 → 用户可读的详细状态（v2.2.5）：

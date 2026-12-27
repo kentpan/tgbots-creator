@@ -1,6 +1,6 @@
 import { type Bot, type MiddlewareFn } from "grammy";
 import type { InlineKeyboardMarkup } from "grammy/types";
-import { buildConversationStorage } from "../session-storage";
+import { buildConversationStorage, type StorageAdapterLike } from "../session-storage";
 import {
   conversations,
   createConversation,
@@ -104,6 +104,39 @@ import type { MenuCommandRegistry } from "@/services/bot-menu";
 
 export const TGAPI_CONVERSATION_ID = "tgapi-main";
 
+/**
+ * v4.0.6 对话状态版本（关键自愈机制）：
+ * conversations 插件把对话执行记录持久化到 D1，部署新代码后若对话函数控制流有变，
+ * 旧状态的 op 序列与新代码不匹配 → 重放抛 "Bad replay, expected op 'external'"
+ * → 整个更新处理中断，用户发任何消息都无回复（线上实测）。
+ * 对话体逻辑变更时必须递增本版本号：storage key 随之变化，旧状态自然失联
+ * （视为无活跃对话，用户重新 /start 即可），绝不重放不兼容状态。
+ */
+const TGAPI_FLOW_VERSION = 5;
+
+/**
+ * 活跃对话状态注册表（botId → storage adapter + prefix）：
+ * 供全局错误边界在捕获 "Bad replay" 时清除损坏的对话状态（自愈兜底）。
+ */
+const conversationStateRegistry = new Map<
+  string,
+  { adapter: StorageAdapterLike; prefix: string }
+>();
+
+/** 清除指定 bot+chat 的对话状态（Bad replay 自愈；找不到注册信息返回 false） */
+export async function clearTgApiConversationState(
+  botId: bigint,
+  chatId: number,
+): Promise<boolean> {
+  const entry = conversationStateRegistry.get(String(botId));
+  if (!entry) return false;
+  await entry.adapter.delete(`${entry.prefix}${String(chatId)}`);
+  console.log(
+    `TGAPI conversation state cleared for bot ${botId} chat ${chatId} (Bad replay recovery)`,
+  );
+  return true;
+}
+
 /** 键盘模式门禁消息内嵌按钮 callback（v2.2.7）：点击进入验证；历史按钮由兜底处理器接住 */
 const TGAPI_GATE_CALLBACK = "tgapi:gate";
 
@@ -193,9 +226,18 @@ export async function registerTgApiConversation(bot: Bot<BotContext>, deps: TgAp
   // 这里注入与 session 同源的持久化 storage（D1/R2/S3/sqlite），跨请求恢复对话。
   let convStorage: unknown;
   try {
-    const built = await buildConversationStorage(deps.botId);
+    const built = await buildConversationStorage(deps.botId, TGAPI_FLOW_VERSION);
     if (built) {
       convStorage = built.storage;
+      // 注册到模块级 registry：全局错误边界捕获 "Bad replay" 时据此清除损坏状态
+      const storageShape = built.storage as {
+        adapter: StorageAdapterLike;
+        prefix: string;
+      };
+      conversationStateRegistry.set(String(deps.botId), {
+        adapter: storageShape.adapter,
+        prefix: storageShape.prefix,
+      });
       console.log(`TGAPI bot #${deps.botId} conversation storage 已持久化: ${built.detail}`);
     }
   } catch (error) {
@@ -317,6 +359,16 @@ async function tgapiMainFlow(
    */
   const isExit = (target: { msg?: { text?: string } }): boolean =>
     isRestart(target) || (target.msg?.text?.trim() ?? "") === texts().cancelLabel;
+
+  /**
+   * v4.0.6 重置门禁验证失败计数：/start 重开、「取消」、申请结束（成功/失败）
+   * 都算一次全新的验证机会（连续 3 次按重置后的连续口径计）。
+   * 已被风控的用户不受影响 —— clearTgApiGateFails 只删除未封禁（banned_until 为空）的
+   * 累计行，风控行必须等懒判定过期或管理员解除。
+   */
+  const resetGateFailCount = async (): Promise<void> => {
+    await conversation.external(() => clearTgApiGateBanFails(gateDeps, userId));
+  };
 
   /** 主键盘 markup（常驻键盘；设置类确认/创建结果收尾随本键盘一并重新显示） */
   const mainMarkup = renderCustomKeyboardMarkup(keyboard);
@@ -568,7 +620,9 @@ async function tgapiMainFlow(
   const runGateStep = async (entry: FlowCtx): Promise<StepResult> => {
     // 「取消」键盘按钮 = 重置：清掉残留的子流程键盘（取消按钮等），随后
     // 由调用方回到门禁消息（未解锁）或主键盘（按钮级门禁步 → showMenu）。
+    // 同时重置验证失败计数（风控中的用户除外）。
     const exitGate = async (target: FlowCtx): Promise<StepResult> => {
+      await resetGateFailCount();
       await target.reply(sys().cancelled, { reply_markup: { remove_keyboard: true } });
       return "restart";
     };
@@ -593,16 +647,19 @@ async function tgapiMainFlow(
     await entry.reply(texts().unlockPrompt, { reply_markup: gateMarkup });
     if (cfg.unlockMode === "captcha") {
       while (true) {
-        // 每次受理验证码前先过风控（封禁中不接受验证码输入）
-        const ban = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
-        if (ban.banned) {
-          await entry.reply(sys().gateBanActive(ban.remainingMinutes));
-          continue;
-        }
         const evt = await conversation.wait();
         lang = langOf(evt);
         // 「取消」绝不当验证码核验（不消耗外部核验次数、不计风控失败）
         if (isExit(evt)) return await exitGate(evt);
+        // 每次受理验证码前先过风控（封禁中不接受验证码输入）。
+        // 必须在 wait() 之后：放在 wait 之前会形成「reply→continue」死循环
+        // （每圈 2 次 D1 调用+1 条回复直到撞 Cloudflare subrequest 上限），
+        // 表现为风控提示刷屏 + 请求超时无响应。
+        const ban = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
+        if (ban.banned) {
+          await evt.reply(sys().gateBanActive(ban.remainingMinutes));
+          continue;
+        }
         if (evt.callbackQuery?.data === TGAPI_GATE_CALLBACK) {
           await evt.answerCallbackQuery().catch(() => undefined);
           // 点击验证按钮 → 输码提示（下一条文本即验证码）
@@ -619,7 +676,7 @@ async function tgapiMainFlow(
         const outcome = await attemptCaptchaUnlock(evt, code);
         if (outcome === "done") return "done";
         if (outcome === "banned") {
-          // 触发封禁：回到循环顶部进入风控等待（下一条消息收到剩余时间提示）
+          // 触发封禁：回到 wait 等待（后续消息收到剩余时间提示，每条消息至多一条）
           continue;
         }
       }
@@ -756,7 +813,11 @@ async function tgapiMainFlow(
           continue;
         }
         await ctx.reply(
-          kind === "rate-limited" ? sys().requestCodeRejected24h : sys().requestLoginCodeFail(),
+          kind === "busy"
+            ? sys().serverBusy
+            : kind === "rate-limited"
+              ? sys().requestCodeRejected24h
+              : sys().requestLoginCodeFail(),
         );
         await sendMenu(ctx);
         return "done";
@@ -846,10 +907,14 @@ async function tgapiMainFlow(
       loginStepGetStelCookieSafe(phone, randomHash, providedCode, applyTransport),
     );
     if (!login.ok) {
-      // v3.0.7：用户侧只回两种固定文案。接口原文只进日志，不再回显。
+      // v3.0.7：用户侧只回固定中性文案。接口原文只进日志，不再回显。
       const kind = classifyTgApiFlowError(login.error);
       const failureText =
-        kind === "rate-limited" ? sys().requestCodeRejected24h : texts().invalidCode;
+        kind === "busy"
+          ? sys().serverBusy
+          : kind === "rate-limited"
+            ? sys().requestCodeRejected24h
+            : texts().invalidCode;
       await editProgress(failureText, false);
       console.log(
         `TGAPI bot #${botId} conversation login rejected: user ${from.id} kind=${kind} reason=${login.error.slice(0, 120)}`,
@@ -861,8 +926,18 @@ async function tgapiMainFlow(
 
     // 抓取现有 APP → 无则按确定参数创建 → 再抓取（与内嵌模式同一管道）
     const fetched = await conversation.external(() => getTgApiExistingAppSafe(login.cookie, login.transport));
-    let scraped = fetched?.result ?? null;
-    let activeTransport = fetched?.transport ?? login.transport;
+    if (!fetched.ok) {
+      // 抓取失败（超时/网络 = 服务器繁忙；其余 = 页面异常）
+      await editProgress(fetched.busy ? sys().serverBusy : texts().erredPage, false);
+      console.log(
+        `TGAPI bot #${botId} conversation /apps scrape failed: user ${from.id} busy=${fetched.busy}`,
+      );
+      // 键盘已随发码移除：流程结束必须恢复主键盘
+      await sendMenu(ctx);
+      return "done";
+    }
+    let scraped = fetched.result;
+    let activeTransport = fetched.transport;
     const existingAppHash = scraped && !scraped.ok ? scraped.appHash : "";
     // 区分「本次新建」（走 create）与「该号码已申请过」（抓取直接命中现有 APP），
     // 两种结局首行标识不同（🎉 创建成功 / ⚠️ 已申请过）
@@ -884,7 +959,11 @@ async function tgapiMainFlow(
       if (!created.ok) {
         const kind = classifyTgApiFlowError(created.error);
         await editProgress(
-          kind === "rate-limited" ? sys().requestCodeRejected24h : texts().erredPage,
+          kind === "busy"
+            ? sys().serverBusy
+            : kind === "rate-limited"
+              ? sys().requestCodeRejected24h
+              : texts().erredPage,
           false,
         );
         console.log(
@@ -974,8 +1053,9 @@ async function tgapiMainFlow(
       const evt = await conversation.wait();
       lang = langOf(evt);
       const text = (evt.msg?.text ?? "").trim();
-      // 「/start」与「取消」键盘按钮等价：重置回主键盘初始状态
+      // 「/start」与「取消」键盘按钮等价：重置回主键盘初始状态，并重置验证失败计数
       if (isExit(evt)) {
+        await resetGateFailCount();
         showMenu = true;
         continue outer;
       }
@@ -1058,12 +1138,14 @@ async function tgapiMainFlow(
             showMenu = true;
             continue outer;
           }
+          // 申请结束（成功/失败）：重置验证失败计数（风控中的用户除外）
+          await resetGateFailCount();
           break;
         }
         case "my": {
           // v4.0.6 回退：我的API 直接展示旧台账（不做实时登录检测）。
-          // 手机号来源 = 申请时 Telegram 官方 request_contact 提供的当前账号手机号
-          // （不是任何会话缓存），跨用户/跨账号零串用。
+          // 手机号 = 申请时用户手输并通过 Telegram 校验的国际格式号码（台账
+          // bot_id+user_id 维度隔离，不存在跨用户缓存）。
           const botUser = await conversation.external(async () => {
             const row = await getTgApiBotUser(botId, userId);
             return row
@@ -1270,12 +1352,16 @@ async function loginStepGetStelCookieSafe(
 async function getTgApiExistingAppSafe(
   cookie: string,
   transport: TgApiFlowTransport,
-): Promise<{ result: TgOrgScrapeResult; transport: TgApiFlowTransport } | null> {
+): Promise<
+  | { ok: true; result: TgOrgScrapeResult; transport: TgApiFlowTransport }
+  | { ok: false; busy: boolean }
+> {
   try {
-    return await getTgApiApp(cookie, transport);
+    const out = await getTgApiApp(cookie, transport);
+    return { ok: true, result: out.result, transport: out.transport };
   } catch (error) {
     console.error("TGAPI conversation /apps scrape failed:", error);
-    return null;
+    return { ok: false, busy: classifyTgApiFlowError(error) === "busy" };
   }
 }
 

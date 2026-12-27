@@ -149,15 +149,26 @@ export function briefError(error: unknown): string {
  * my.telegram.org / 面板代理错误的统一分类。
  * 上游失败原文可能含任意键名（如 Too many attempts / fields_id），按真实原文特征分类；
  * 用户侧只回固定中性文案，原始响应仅进服务端日志。
+ * v4.0.6 新增 busy：网络/超时类基础设施故障（用户侧统一回「服务器繁忙，请稍后重试」）。
  */
 export type TgApiFlowErrorKind =
   | "phone-invalid"
   | "code-invalid"
   | "rate-limited"
+  | "busy"
   | "unknown";
 
 export function classifyTgApiFlowError(error: unknown): TgApiFlowErrorKind {
   const text = briefError(error);
+  // busy 必须最先判定：超时/网络错误的原文不会携带业务语义（PHONE_NUMBER_INVALID 等），
+  // 但可能偶含状态码片段，避免被误分类为业务失败
+  if (
+    /timed? ?out|aborted|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|TLS|socket|terminated|reset by peer|temporarily unavailable/i.test(
+      text,
+    )
+  ) {
+    return "busy";
+  }
   if (/PHONE_NUMBER_INVALID|Invalid phone number|INVALID_PHONE|手机号(?:格式)?无效/i.test(text)) {
     return "phone-invalid";
   }

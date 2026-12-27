@@ -123,9 +123,14 @@ export function parseCodeApiConfig(raw: string): CodeApiConfig | null {
       success_value:
         parsed.success_value === undefined ? "true" : String(parsed.success_value),
       timeout_seconds:
-        typeof parsed.timeout_seconds === "number" && parsed.timeout_seconds > 0
-          ? parsed.timeout_seconds
-          : 10,
+        // v4.0.6 强制下限 15s：部署环境（Cloudflare Pages）到验证接口的响应实测可达
+        // 13s+，10s 默认会切断慢响应导致「点击后没反应」
+        Math.max(
+          typeof parsed.timeout_seconds === "number" && parsed.timeout_seconds > 0
+            ? parsed.timeout_seconds
+            : 15,
+          15,
+        ),
       rads_base_url:
         typeof parsed.rads_base_url === "string" && parsed.rads_base_url.trim()
           ? parsed.rads_base_url.trim().replace(/\/$/, "")

@@ -34,6 +34,7 @@ import { codeQuestion } from "./verification-question";
 import { registerAiSupport, type AiSupportConfig } from "./handlers/ai-support";
 import { registerBuiltinCommandHandlers } from "./handlers/builtin-commands";
 import { registerTgApiHandlers } from "./handlers/tgapi";
+import { clearTgApiConversationState } from "./handlers/tgapi-conversation";
 import { registerCheckinBareText } from "./handlers/checkin";
 import { registerKeywordAutoReply } from "./handlers/keywords";
 import { registerBadwordModeration } from "./handlers/moderation";
@@ -430,6 +431,25 @@ async function createMenuBot(row: BotRow, menuConfig: BotMenuConfig, mode: Effec
   });
   bot.catch((error) => {
     console.error(`Menu bot #${row.id} update error:`, error.error);
+    // v4.0.6 Bad replay 自愈：部署新代码后，D1 中持久化的旧对话状态与新代码
+    // 控制流不匹配 → conversations 重放抛 "Bad replay, expected op 'external'"
+    // → 更新处理中断，用户发任何消息都无回复。此处清除损坏状态并提示重新 /start。
+    const rawError = (error as { error?: unknown }).error;
+    const rawMessage = rawError instanceof Error ? rawError.message : String(rawError ?? "");
+    if (/Bad replay/i.test(rawMessage)) {
+      const chatId = (error as { ctx?: { chat?: { id?: number } } }).ctx?.chat?.id;
+      if (chatId !== undefined) {
+        void clearTgApiConversationState(BigInt(row.id), chatId)
+          .catch((cleanupError: unknown) => {
+            console.error(`Menu bot #${row.id} Bad replay 状态清理失败 (chat ${chatId}):`, cleanupError);
+          });
+        void error.ctx
+          ?.reply("⚠️ 会话状态已失效，请重新发送 /start 开始。")
+          .catch((replyError: unknown) => {
+            console.error(`Menu bot #${row.id} Bad replay 提示发送失败 (chat ${chatId}):`, replyError);
+          });
+      }
+    }
   });
   return {
     bot,

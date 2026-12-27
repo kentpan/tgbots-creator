@@ -796,7 +796,11 @@ export async function registerTgApiHandlers(
         return;
       }
       await ctx.reply(
-        kind === "rate-limited" ? sys.requestCodeRejected24h : sys.requestLoginCodeFail(),
+        kind === "busy"
+          ? sys.serverBusy
+          : kind === "rate-limited"
+            ? sys.requestCodeRejected24h
+            : sys.requestLoginCodeFail(),
       );
     }
   }
@@ -847,10 +851,14 @@ export async function registerTgApiHandlers(
         flow.transport ?? { mode: "direct" },
       );
       if (!login.ok) {
-        // v3.0.7：用户侧只回两种固定文案；接口原文只进日志。
+        // v3.0.7：用户侧只回固定中性文案；接口原文只进日志。
         const kind = classifyTgApiFlowError(login.error);
         await editProgress(
-          kind === "rate-limited" ? sys.requestCodeRejected24h : texts.invalidCode,
+          kind === "busy"
+            ? sys.serverBusy
+            : kind === "rate-limited"
+              ? sys.requestCodeRejected24h
+              : texts.invalidCode,
           false,
         );
         ctx.session.tgapi = undefined;
@@ -938,7 +946,11 @@ export async function registerTgApiHandlers(
       } else {
         const kind = classifyTgApiFlowError(createError);
         await editProgress(
-          kind === "rate-limited" ? sys.requestCodeRejected24h : texts.erredPage,
+          kind === "busy"
+            ? sys.serverBusy
+            : kind === "rate-limited"
+              ? sys.requestCodeRejected24h
+              : texts.erredPage,
           false,
         );
         console.log(

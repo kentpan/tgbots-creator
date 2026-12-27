@@ -237,6 +237,8 @@ export interface TgApiSystemTexts {
   requestLoginCodeFail: () => string;
   /** 请求过多触发 my.telegram.org 24h 风控时的唯一文案 */
   requestCodeRejected24h: string;
+  /** v4.0.6 网络/超时类基础设施故障的统一文案（busy 分类） */
+  serverBusy: string;
   pipelineFail: () => string;
   /** 语言切换按钮（v2.1.14 起 /language 指令已移除）点击后的切换确认文案 */
   languageHelp: (current: string) => string;
@@ -268,6 +270,7 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
     requestLoginCodeFail: () =>
       "⚠️ 登录码请求未能完成，请检查手机号后稍后重试，或发送 /start 重新开始。",
     requestCodeRejected24h: "⌛ 由于请求过多，my.telegram.org 已暂时限制该号码。限制针对号码本身，重复尝试无效，请大约一天后再试。",
+    serverBusy: "⚠️ 服务器繁忙，请稍后重试。",
     pipelineFail: () => "⚠️ 申请处理未能完成，请稍后重试，或发送 /start 重新开始。",
     languageHelp: (current) =>
       `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
@@ -301,6 +304,7 @@ export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
       "⚠️ The login code request could not be completed. Check your phone number and try again later, or send /start to restart.",
     requestCodeRejected24h:
       "⌛ Too many requests: my.telegram.org has temporarily limited this phone number. The limit applies to the number itself — retrying will not help. Please try again in about a day.",
+    serverBusy: "⚠️ The server is busy. Please try again later.",
     pipelineFail: () =>
       "⚠️ The application could not be completed. Please try again later, or send /start to restart.",
     languageHelp: (current) =>
