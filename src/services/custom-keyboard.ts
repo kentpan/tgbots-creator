@@ -265,11 +265,9 @@ export function renderCustomKeyboardMarkup(config: CustomKeyboardConfig): Keyboa
 }
 
 /**
- * 手机号输入阶段键盘（v2.3.1：按需求移除「共享我的手机号」按钮）。
- *
- * 旧版用 Keyboard#requestContact 展示共享手机号按钮；现只允许手输国际格式手机号，
- * 键盘只保留「取消」一个按钮。用户仍可直接手输手机号（流程本就支持手输）。
- * 保留 shareText 形参仅为兼容既有调用签名，不再渲染共享按钮。
+ * 手机号输入阶段键盘（v2.3.1：手输国际格式手机号，键盘只保留「取消」按钮）。
+ * 手机号仅由用户手输提供，不做任何会话缓存：申请结束（成功/失败/取消//start）
+ * 后随对话状态一并丢弃，绝不跨用户复用。
  */
 export function requestContactKeyboard(_shareText: string, cancelText: string): KeyboardMarkup {
   const keyboard = new Keyboard().text(cancelText);

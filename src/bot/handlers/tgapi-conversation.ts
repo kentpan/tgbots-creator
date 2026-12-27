@@ -331,24 +331,26 @@ async function tgapiMainFlow(
 
   /**
    * v4.0.6 创建流程的门禁开关（/createapi 指令与按钮同源）：
-   * 指令无按钮 action，以键盘树中「创建API」按钮的 tgapi_unlock 配置为准。
+   * 指令无按钮 action，以键盘树中「创建API」按钮的门禁配置为准。
+   * tgapi_relock=true 隐含需要门禁（「申请成功后需再次解锁」语义 = 每次申请前
+   * 必须先过门禁，否则锁定无意义）—— 修复 relock 单开时门禁永不触发的缺陷。
    */
-  const hasCreateUnlock = (rows: CustomKeyboardConfig["root"]["rows"]): boolean => {
+  const hasCreateGate = (rows: CustomKeyboardConfig["root"]["rows"]): boolean => {
     for (const row of rows) {
       for (const btn of row.buttons) {
         if (
           btn.action?.type === "tgapi_func" &&
           btn.action.tgapi_func === "create" &&
-          btn.action.tgapi_unlock === true
+          (btn.action.tgapi_unlock === true || btn.action.tgapi_relock === true)
         ) {
           return true;
         }
-        if (btn.submenu && hasCreateUnlock(btn.submenu.rows)) return true;
+        if (btn.submenu && hasCreateGate(btn.submenu.rows)) return true;
       }
     }
     return false;
   };
-  const createUnlockRequired = hasCreateUnlock(keyboard.root.rows);
+  const createUnlockRequired = hasCreateGate(keyboard.root.rows);
 
   /** 文本 → 分发动作（键盘按钮优先，其次固定指令映射） */
   const resolveAction = (
@@ -1015,10 +1017,11 @@ async function tgapiMainFlow(
         continue outer;
       }
 
-      // —— 通用门禁中间件步（tgapi-gate 组件）：按钮声明 tgapi_unlock（或
-      // /createapi 指令映射到带 tgapi_unlock 的创建按钮）且未解锁 → 先过门禁 ——
+      // —— 通用门禁中间件步（tgapi-gate 组件）：按钮声明门禁（tgapi_unlock，或
+      // tgapi_relock 隐含门禁）且未解锁 → 先过门禁；/createapi 指令与按钮同源 ——
       const unlockRequired =
         resolved.action?.tgapi_unlock === true ||
+        resolved.action?.tgapi_relock === true ||
         (resolved.func === "create" && !resolved.action && createUnlockRequired);
       if (unlockRequired) {
         const unlocked = await conversation.external(async () => Boolean(await getTgApiUnlock(botId, userId)));
@@ -1058,144 +1061,29 @@ async function tgapiMainFlow(
           break;
         }
         case "my": {
+          // v4.0.6 回退：我的API 直接展示旧台账（不做实时登录检测）。
+          // 手机号来源 = 申请时 Telegram 官方 request_contact 提供的当前账号手机号
+          // （不是任何会话缓存），跨用户/跨账号零串用。
           const botUser = await conversation.external(async () => {
             const row = await getTgApiBotUser(botId, userId);
             return row
               ? { appPhone: row.appPhone, appId: row.appId, appHash: row.appHash }
               : null;
           });
-          if (!botUser?.appPhone) {
-            // 没有任何已申请记录（连手机号都没有）：无从检测，直接回未申请提示
+          if (!botUser?.appId) {
             await replyTemplate(evt, action?.tgapi_fail, texts().myApiEmpty);
             break;
           }
-          // v4.0.6 我的API 实时检测：用已存手机号真实登录 my.telegram.org 判定是否已申请。
-          // 发码阶段代理通道可直接返回 already_applied；直连通道发码成功只说明号码有效，
-          // 是否已申请必须登录后抓取 /apps 才能判定 —— 因此发码成功后统一进入验证码等待。
-          const phone = botUser.appPhone;
-          const sent = await conversation.external(() => requestTgCodeGetRandomHashSafe(phone));
-          if (sent.ok && sent.alreadyApplied) {
-            const a = sent.alreadyApplied;
-            await conversation.external(async () => {
-              await saveTgApiBotUser({
-                botId,
-                userId,
-                appPhone: a.phone,
-                appId: a.apiId,
-                appHash: a.apiHash,
-              });
-            });
-            await evt.reply(buildAlreadyAppliedHTML(a.phone, {
-              appId: a.apiId,
-              apiHash: a.apiHash,
-              testConfiguration: { ip: "", dc: "" },
-              productionConfiguration: { ip: "", dc: "" },
-            }), { parse_mode: "HTML", reply_markup: mainMarkup });
-            break;
-          }
-          if (!sent.ok) {
-            const kind = classifyTgApiFlowError(sent.error);
-            if (kind === "phone-invalid") {
-              // 存量手机号本身无效：按未申请处理并引导创建
-              await replyTemplate(evt, action?.tgapi_fail, texts().myApiEmpty);
-            } else {
-              await evt.reply(
-                kind === "rate-limited" ? sys().requestCodeRejected24h : sys().requestLoginCodeFail(),
-              );
-              await sendMenu(evt);
-            }
-            break;
-          }
-          await evt.reply(texts().afterRecvdCode, {
-            parse_mode: "HTML",
-            // 必须是纯 ReplyKeyboardRemove（同创建流程）：keyboard 字段并存会被
-            // Telegram 按 ReplyKeyboardMarkup 解析，remove_keyboard 被忽略
-            reply_markup: { remove_keyboard: true },
-          });
-          let myHandled = false;
-          while (!myHandled) {
-            const codeEvt = await conversation.wait();
-            lang = langOf(codeEvt);
-            // 「/start」与「取消」等价：重置回主键盘初始状态
-            if (isExit(codeEvt)) {
-              showMenu = true;
-              continue outer;
-            }
-            const extracted = extractTgWebLoginCode(
-              codeEvt.msg?.text ?? "",
-              codeEvt.msg?.entities ?? codeEvt.msg?.caption_entities,
-            );
-            if (!extracted) {
-              await codeEvt.reply(texts().invalidCode, { parse_mode: "HTML" });
-              continue;
-            }
-            const progress = await codeEvt.reply(texts().beforeSuccLogin);
-            const editProgress = async (text: string, parseHtml: boolean): Promise<void> => {
-              await codeEvt.api.editMessageText(chatId, progress.message_id, text, {
-                ...(parseHtml ? { parse_mode: "HTML" } : {}),
-                link_preview_options: { is_disabled: true },
-              });
-            };
-            const login = await conversation.external(() =>
-              loginStepGetStelCookieSafe(phone, sent.hash, extracted, sent.transport),
-            );
-            if (!login.ok) {
-              const kind = classifyTgApiFlowError(login.error);
-              await editProgress(
-                kind === "rate-limited" ? sys().requestCodeRejected24h : texts().invalidCode,
-                false,
-              );
-              // 键盘已随发码移除：流程结束必须恢复主键盘（与创建流程一致）
-              await sendMenu(ctx);
-              myHandled = true;
-              break;
-            }
-            const fetched = await conversation.external(() =>
-              getTgApiExistingAppSafe(login.cookie, login.transport),
-            );
-            const scraped = fetched?.result ?? null;
-            const existingInfo = scraped?.ok ? scraped.info : null;
-            if (existingInfo) {
-              // 已申请：回读四行明文凭据并同步台账
-              await conversation.external(async () => {
-                await saveTgApiBotUser({
-                  botId,
-                  userId,
-                  appPhone: phone,
-                  appId: existingInfo.appId,
-                  appHash: existingInfo.apiHash,
-                });
-              });
-              try {
-                await codeEvt.api.deleteMessage(chatId, progress.message_id);
-              } catch (error) {
-                console.error(
-                  `TGAPI bot #${botId} my-check delete progress failed: user ${from.id} message_id=${progress.message_id}:`,
-                  error,
-                );
-              }
-              await codeEvt.reply(buildAlreadyAppliedHTML(phone, existingInfo), {
-                parse_mode: "HTML",
-                reply_markup: mainMarkup,
-              });
-            } else if (scraped && !scraped.ok && scraped.appHash) {
-              // 抓取返回创建表单 hash = 该号码在 my.telegram.org 没有 APP → 未申请
-              try {
-                await codeEvt.api.deleteMessage(chatId, progress.message_id);
-              } catch (error) {
-                console.error(
-                  `TGAPI bot #${botId} my-check delete progress failed: user ${from.id} message_id=${progress.message_id}:`,
-                  error,
-                );
-              }
-              await replyTemplate(codeEvt, action?.tgapi_fail, texts().myApiEmpty);
-              await sendMenu(ctx);
-            } else {
-              await editProgress(texts().erredPage, false);
-              await sendMenu(ctx);
-            }
-            myHandled = true;
-          }
+          await replyTemplate(
+            evt,
+            action?.tgapi_success,
+            texts().myApiResult,
+            {
+              phone: botUser.appPhone ?? "-",
+              api_id: botUser.appId,
+              api_hash: botUser.appHash ?? "-",
+            },
+          );
           break;
         }
         case "platform": {

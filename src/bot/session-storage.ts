@@ -724,11 +724,6 @@ export interface BotSessionData {
     /** 申请开始时选定的传输通道；代理 cookies 在输入验证码前必须留在服务端会话内。 */
     transport?: import("@/services/tgapi-apply-transport").TgApiFlowTransport;
     /**
-     * v4.0.6 我的API 实时检测标记：code 状态由「我的API」入口进入（登录码核验后
-     * 只抓取 /apps 判定已申请/未申请，不走创建），与创建流程共用同一状态机。
-     */
-    myCheck?: boolean;
-    /**
      * 按钮级结果消息模板（v2.1.16）：点击「创建API」按钮时从按钮 action 带入，
      * 登录码流程结束时渲染（success=创建成功消息 {{phone}}/{{api_id}}/{{api_hash}}，
      * fail=失败消息 {{error}}；留空用内置默认文案）。

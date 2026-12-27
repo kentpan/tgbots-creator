@@ -516,10 +516,11 @@ export async function registerTgApiHandlers(
   }
 
   /**
-   * 我的API功能（v4.0.6 实时检测）：用台账已存手机号真实登录 my.telegram.org
-   * 检测是否已申请 —— 发码 → 会话进入 code 状态（myCheck=true）→ 用户转发
-   * Telegram 登录码 → 登录抓取 /apps：已有 APP 返回四行明文凭据；无 APP 返回
-   * 未申请提示。发码阶段代理通道可直接返回 already_applied（无需验证码）。
+   * 我的API功能（v4.0.6 回退为直接展示旧台账）：
+   * 格式：📱 号码 / 🆔 api_id / 🔑 api_hash 三行；未创建时给出明确引导。
+   * 手机号 = 申请时用户手输并通过 Telegram 校验的国际格式号码（tgapi_bot_users
+   * 台账，bot_id+user_id 维度隔离，不存在跨用户缓存）；按钮槽位消息
+   *（tgapi_success/tgapi_fail）保留，{{phone}}/{{api_id}}/{{api_hash}} 可用。
    */
   async function runMyApi(
     ctx: BotContext,
@@ -528,75 +529,31 @@ export async function registerTgApiHandlers(
   ): Promise<void> {
     const from = ctx.from;
     if (!from || from.is_bot) return;
-    const texts = resolveTgApiTexts(cfg, lang);
-    const sys = TGAPI_SYSTEM_TEXTS[lang];
     const botUser = await getTgApiBotUser(botId, BigInt(from.id));
     const templateText = (template: MenuTgApiResponse | undefined): string => {
       const primary = (lang === "zh" ? template?.zh : template?.en)?.trim() ?? "";
       return primary || (lang === "zh" ? template?.en : template?.zh)?.trim() || "";
     };
-    if (!botUser?.appPhone) {
-      // 没有任何已申请记录（连手机号都没有）：无从检测，直接回未申请提示
+    if (!botUser?.appId) {
       const failRaw = templates ? templateText(templates.fail) : "";
       await ctx.reply(
-        renderMenuTemplate(failRaw || texts.myApiEmpty, varsFromContext(ctx)),
+        renderMenuTemplate(failRaw || resolveTgApiTexts(cfg, lang).myApiEmpty, varsFromContext(ctx)),
       );
       return;
     }
-    const phone = botUser.appPhone;
-    try {
-      const sent = await sendTgApiLoginCode(phone);
-      if (sent.alreadyApplied) {
-        const a = sent.alreadyApplied;
-        await saveTgApiBotUser({
-          botId,
-          userId: BigInt(from.id),
-          appPhone: a.phone,
-          appId: a.apiId,
-          appHash: a.apiHash,
-        });
-        await ctx.reply(buildAlreadyAppliedHTML(a.phone, {
-          appId: a.apiId,
-          apiHash: a.apiHash,
-          testConfiguration: { ip: "", dc: "" },
-          productionConfiguration: { ip: "", dc: "" },
-        }), { parse_mode: "HTML" });
-        return;
-      }
-      if (!sent.randomHash) {
-        // 代理通道异常兜底：发码成功但没有 random_hash 无法继续（真实失败已在 transport 层抛错）
-        throw new Error("TGAPI my-check send_code returned empty random_hash");
-      }
-      ctx.session.tgapi = {
-        state: "code",
-        phone,
-        phoneAttempts: 0,
-        randomHash: sent.randomHash,
-        transport: sent.transport,
-        myCheck: true,
-      };
-      // 我的API 按钮的失败槽位模板随会话透传（code 状态结束后按 myApiEmpty 渲染）
-      ctx.session.tgapiPendingSlot =
-        templates?.success || templates?.fail
-          ? { success: templates.success, fail: templates.fail }
-          : undefined;
-      await ctx.reply(texts.afterRecvdCode, { parse_mode: "HTML" });
-    } catch (error) {
-      console.error(
-        `TGAPI bot #${botId} my-check send_password failed: user ${from.id} phone=${phone.slice(0, 6)}****:`,
-        error,
-      );
-      const kind = classifyTgApiFlowError(error);
-      if (kind === "phone-invalid") {
-        // 存量手机号本身无效：按未申请处理并引导创建
-        const failRaw = templates ? templateText(templates.fail) : "";
-        await ctx.reply(renderMenuTemplate(failRaw || texts.myApiEmpty, varsFromContext(ctx)));
-        return;
-      }
-      await ctx.reply(
-        kind === "rate-limited" ? sys.requestCodeRejected24h : sys.requestLoginCodeFail(),
-      );
-    }
+    const vars = {
+      ...varsFromContext(ctx),
+      phone: botUser.appPhone ?? "-",
+      api_id: botUser.appId,
+      api_hash: botUser.appHash ?? "-",
+    };
+    const successRaw = templates ? templateText(templates.success) : "";
+    await ctx.reply(
+      renderMenuTemplate(successRaw || resolveTgApiTexts(cfg, lang).myApiResult, vars),
+    );
+    console.log(
+      `TGAPI bot #${botId} my api delivered: user ${from.id} app_id=${botUser.appId}`,
+    );
   }
 
   // v2.1.16：TGAPI 内置功能执行器（菜单按钮 tgapi_func 点击统一入口，bot-menu 渲染层调用）。
@@ -616,7 +573,9 @@ export async function registerTgApiHandlers(
       return;
     }
     if (func === "create") {
-      await runCreateApi(ctx as BotContext, lang, unlock, { success, fail, relock });
+      // tgapi_relock=true 隐含门禁：「申请成功后需再次解锁」语义 = 每次申请前必须
+      // 先过门禁（否则锁定无意义）；修复 relock 单开时门禁永不触发的缺陷。
+      await runCreateApi(ctx as BotContext, lang, unlock || relock, { success, fail, relock });
       return;
     }
     if (func === "my") {
@@ -872,15 +831,11 @@ export async function registerTgApiHandlers(
       `TGAPI bot #${botId} login code message received: user ${from.id} forwarded=${ctx.message?.forward_origin ? "yes" : "no"} extracted=${providedCode ? "yes" : "no"}`,
     );
     if (!providedCode) {
-      // 原实现：IN_VALID_CODE_PVDED 并回退 INPUT_PHONE_NUMBER（要求重新输手机号）
+      // 原实现：IN_VALID_CODE_PVDED 并回退 INPUT_PHONE_NUMBER（要求重新输手机号）。
+      // v4.0.6：回退时立即丢弃缓存的手机号/发码会话（randomHash/transport），
+      // 任何结束点都不允许手机号残留。
       await editProgress(texts.invalidCode, true);
-      if (flow.myCheck) {
-        // 我的API 实时检测：验证码无效直接结束（与创建流程的回退手机号语义不同）
-        ctx.session.tgapi = undefined;
-        ctx.session.tgapiPendingSlot = undefined;
-        return;
-      }
-      ctx.session.tgapi = { ...ctx.session.tgapi, state: "phone" };
+      ctx.session.tgapi = { state: "phone" };
       return;
     }
 
@@ -902,51 +857,6 @@ export async function registerTgApiHandlers(
         console.log(
           `TGAPI bot #${botId} my.telegram.org login rejected: user ${from.id} kind=${kind} reason=${login.error.slice(0, 120)}`,
         );
-        return;
-      }
-
-      if (flow.myCheck) {
-        // 我的API 实时检测（v4.0.6）：登录后只抓取 /apps 判定，不走创建流程。
-        let checkScraped: TgOrgScrapeResult | null = null;
-        try {
-          const fetched = await getTgApiApp(login.cookie, login.transport);
-          checkScraped = fetched.result;
-        } catch (error) {
-          console.error(`TGAPI bot #${botId} my-check scrape failed: user ${from.id}:`, error);
-        }
-        if (checkScraped?.ok && checkScraped.info) {
-          // 已申请：四行明文凭据回执并同步台账
-          await saveTgApiBotUser({
-            botId,
-            userId: BigInt(from.id),
-            appPhone: flow.phone,
-            appId: checkScraped.info.appId,
-            appHash: checkScraped.info.apiHash,
-          });
-          await editProgress(buildAlreadyAppliedHTML(flow.phone, checkScraped.info), true);
-          console.log(
-            `TGAPI bot #${botId} my-check applied: user ${from.id} app_id=${checkScraped.info.appId}`,
-          );
-        } else if (checkScraped && !checkScraped.ok && checkScraped.appHash) {
-          // 抓取返回创建表单 hash = 该号码尚无 APP → 未申请提示
-          const slot = ctx.session.tgapiPendingSlot;
-          const failRaw = slot
-            ? ((lang === "zh" ? slot.fail?.zh : slot.fail?.en)?.trim() ||
-              (lang === "zh" ? slot.fail?.en : slot.fail?.zh)?.trim() ||
-              "")
-            : "";
-          await editProgress(
-            renderMenuTemplate(failRaw || texts.myApiEmpty, varsFromContext(ctx)),
-            false,
-          );
-          console.log(
-            `TGAPI bot #${botId} my-check not applied: user ${from.id} phone=${flow.phone.slice(0, 6)}****`,
-          );
-        } else {
-          await editProgress(texts.erredPage, false);
-        }
-        ctx.session.tgapi = undefined;
-        ctx.session.tgapiPendingSlot = undefined;
         return;
       }
 
