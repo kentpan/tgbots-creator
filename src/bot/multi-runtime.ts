@@ -15,6 +15,7 @@ import {
   getBot,
   listBotCommandsByIds,
   getTgApiBotUser,
+  consumeTgApiUnlock,
   type BotRow,
 } from "@/database/operations";
 import { installBotMenu, parseBotMenuConfig, createMenuCommandRegistry, scopeCommandRunnerToGroup, sendMenuMessage, type BotMenuConfig, type MenuCommandRegistry, type MenuCommandRunner } from "@/services/bot-menu";
@@ -27,6 +28,7 @@ import {
   type CustomKeyboardConfig,
 } from "@/services/custom-keyboard";
 import { normalizeReplyContent, countMenuStats } from "@/services/menu-config";
+import { filterTelegramMenuCommands } from "@/services/telegram-commands";
 import { renderBotTextVars, resolveBotTexts, type BotTextVars } from "@/services/bot-messages";
 import { parseBotFeatureConfig, resolveInterfaceMode, type BotFeatureConfig } from "@/services/bot-feature-config";
 import { CommandGroup } from "@grammyjs/commands";
@@ -550,15 +552,21 @@ async function registerBotCapabilities(
         return;
       }
       const action = button.action;
-      // 门禁前置验证：按钮勾选「门禁解锁」或键盘面板开关开启 → 未解锁用户先完成解锁挑战，
-      // 通过后（全局共享解锁状态）重新点击按钮才执行原动作
-      if (action?.gateRequired === true || (feature?.gate.enabled && feature.gateKeyboardRequired)) {
+      // 门禁前置验证：按钮勾选「首次对话解锁门禁」/「申请成功后需再次解锁」
+      // 或键盘面板门禁开关开启 → 未解锁用户先完成解锁挑战，通过后重新点击执行原动作
+      if (
+        action?.gateRequired === true ||
+        action?.tgapi_unlock === true ||
+        action?.tgapi_relock === true ||
+        (feature?.gate.enabled && feature.gateKeyboardRequired)
+      ) {
         const gateFeature =
           feature ??
           parseBotFeatureConfig(JSON.stringify(profile), false);
         const unlocked = await ensureGateUnlocked(BigInt(botId ?? 0), gateFeature, ctx);
         if (!unlocked) return;
       }
+      const runKeyboardAction = async (): Promise<void> => {
       if (action?.type === "command") {
         const target = (action.target ?? "").trim().replace(/^\//, "");
         const runner = target ? menuCommands?.runners.get(target) : undefined;
@@ -567,7 +575,7 @@ async function registerBotCapabilities(
           return;
         }
         await ctx.reply(
-          `⚠️ 指令 /${target || "（未指定）"} 不存在或未在「⌨️ 指令菜单」中勾选：请在机器人管理页勾选后保存。`,
+          `⚠️ 指令 /${target || "（未指定）"} 暂不可用，请稍后重试。`,
         );
         return;
       }
@@ -579,7 +587,7 @@ async function registerBotCapabilities(
       if (action?.type === "url" && ctx.chat) {
         const url = (action.url ?? "").trim();
         if (!/^https?:\/\//.test(url)) {
-          await ctx.reply("⚠️ 该按钮的链接地址未配置或不合法，请联系管理员检查按钮配置。");
+          await ctx.reply("⚠️ 该按钮链接地址暂不可用，请稍后重试。");
           return;
         }
         await ctx.api.sendMessage(ctx.chat.id, action.text || button.text, {
@@ -591,7 +599,7 @@ async function registerBotCapabilities(
       if (action?.type === "web_app" && ctx.chat) {
         const url = (action.url ?? "").trim();
         if (!/^https:\/\//.test(url)) {
-          await ctx.reply("⚠️ WebApp 地址必须为 https，请联系管理员检查按钮配置。");
+          await ctx.reply("⚠️ 该按钮暂不可用，请稍后重试。");
           return;
         }
         if (ctx.chat.type === "private") {
@@ -648,6 +656,14 @@ async function registerBotCapabilities(
       }
       // 无动作配置（kind=text 且未绑定行为）：点击仅作为普通文本放行
       await next();
+      };
+      await runKeyboardAction();
+      if (action?.tgapi_relock === true && ctx.from) {
+        const consumed = await consumeTgApiUnlock(BigInt(botId ?? 0), BigInt(ctx.from.id));
+        if (!consumed) {
+          console.warn(`[gate] bot #${botId} relock consumption found no active unlock for user ${ctx.from.id}`);
+        }
+      }
     });
   }
 
@@ -704,6 +720,29 @@ async function registerBotCapabilities(
   // 此前 multi-runtime 未注册该入口，菜单 bot 在宽松隐私模式/手动回复场景丢失验证码通道。
   bot.on("message:text", handleCodeInput);
 
+  const gateFeature = feature;
+  const withCommandGate = (
+    name: string,
+    runner: (ctx: BotContext) => Promise<void>,
+  ): ((ctx: BotContext) => Promise<void>) => {
+    const relock = gateFeature?.gateCommandsRelock === true;
+    const required =
+      gateFeature?.gate.enabled === true &&
+      (gateFeature.gateCommandsRequired || relock);
+    if (!required || !gateFeature) return runner;
+    return async (ctx) => {
+      const ok = await ensureGateUnlocked(botId ?? BigInt(0), gateFeature, ctx);
+      if (!ok) return;
+      await runner(ctx);
+      if (relock && ctx.from) {
+        const consumed = await consumeTgApiUnlock(botId ?? BigInt(0), BigInt(ctx.from.id));
+        if (!consumed) {
+          console.warn(`[gate] bot #${botId} command relock consumption found no active unlock for user ${ctx.from.id} (${name})`);
+        }
+      }
+    };
+  };
+
   // 指令菜单：「⌨️ 指令菜单」弹窗勾选的指令库条目（bots.config.commandIds）是唯一注册来源
   // —— 未勾选/清空 = 该机器人不注册任何指令（运行时绝不按指令库启用状态自行补注册）；
   // 弹窗保存后经 restartMenuBot 热更新，注册与 Telegram 指令菜单同步始终同源。
@@ -724,6 +763,7 @@ async function registerBotCapabilities(
       .filter((item) => item.type === "builtin")
       .map((item) => ({ name: item.name, intro: item.intro, description: item.description })),
     menuCommands,
+    withCommandGate,
   );
 
   const customItems = library.filter((item) => item.type === "custom");
@@ -740,7 +780,9 @@ async function registerBotCapabilities(
         item.groupId,
         commandName,
         async (ctx) => {
-          await ctx.reply(`⌨️ /${commandName}\n\n${intro}`);
+          await withCommandGate(commandName, async () => {
+            await ctx.reply(`⌨️ /${commandName}\n\n${intro}`);
+          })(ctx as BotContext);
         },
       );
       // v2.1.10：同一运行器同步填充菜单「执行指令」按钮注册表 ——
@@ -760,13 +802,12 @@ async function registerBotCapabilities(
   registerKeywordAutoReply(bot, feature);
   registerBadwordModeration(bot, feature);
 
-  const syncCommandList = library.map((item) => ({
+  const syncCommandList = filterTelegramMenuCommands(library).map((item) => ({
     command: item.name,
     description: item.description.slice(0, 256),
   }));
   // 返回后台同步任务：setMyCommands 写入 Telegram（网络调用，不阻塞轮询启动）
   return async () => {
-    if (syncCommandList.length === 0) return;
     await bot.api.setMyCommands(syncCommandList).catch((error) => {
       console.warn("setMyCommands failed:", error);
     });
@@ -1177,7 +1218,7 @@ export async function syncBotCommandsToTelegram(botId: bigint): Promise<{
     : [];
   const library =
     selectedIds.length > 0 ? await listBotCommandsByIds(selectedIds, { botId }) : [];
-  const menuCommands = library.map((item) => ({
+  const menuCommands = filterTelegramMenuCommands(library).map((item) => ({
     command: item.name,
     description: item.description.slice(0, 256),
   }));

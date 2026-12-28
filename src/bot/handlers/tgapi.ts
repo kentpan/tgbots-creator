@@ -37,6 +37,8 @@ import {
   type TgApiBotConfig,
   type TgApiLang,
 } from "@/services/tgapi-config";
+import { resolveTgApiLanguageValue } from "@/services/tgapi-language";
+import { filterTelegramMenuCommands } from "@/services/telegram-commands";
 import type { TgOrgScrapeResult } from "@/services/my-telegram-org";
 import {
   createTgApiApp,
@@ -214,7 +216,7 @@ export async function registerTgApiHandlers(
   // 指令同步（v2.1.14）：仅勾选的指令写入 Telegram 指令菜单
   //（Telegram 上限 100 条，超出部分按顺序截断）；描述与 syncBotCommandsToTelegram
   // 同一规则（指令库条目 description > intro > 名称）。
-  const myCommands = selectedItems.slice(0, 100).map((item) => ({
+  const myCommands = filterTelegramMenuCommands(selectedItems).slice(0, 100).map((item) => ({
     command: item.name,
     description: (item.description || item.intro || item.name).slice(0, 256),
   }));
@@ -645,10 +647,17 @@ export async function registerTgApiHandlers(
       return;
     }
     if (func === "language") {
-      if (registry.languageRunner) {
-        await registry.languageRunner(ctx);
+      const target = resolveTgApiLanguageValue(value);
+      if (target) {
+        (ctx as BotContext).session.tgapiLang = target;
+        await ctx.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
+        console.log(
+          `TGAPI bot #${botId} language switched: user ${from.id} -> ${target} (value=${value})`,
+        );
         return;
       }
+      await ctx.reply("⚠️ 暂时无法切换语言，请稍后重试。");
+      return;
     }
     await ctx.reply(`⚠️ 未知的 TGAPI 功能：${func}`);
     console.warn(`TGAPI bot #${botId} unknown tgapi_func from user ${from.id}: ${func}`);
@@ -1056,24 +1065,6 @@ export async function registerTgApiHandlers(
         handleUnlockedPrivateMessage(ctx, messageText, contactPhone),
     }),
   );
-
-  // ---------------------------------------------------------------------------
-  // 语言切换（v2.1.14）：不再是 /language 指令 —— 按钮化
-  // ---------------------------------------------------------------------------
-  // 管理端在「消息内嵌按钮」配置「语言切换」按钮（action.type=language），点击后
-  // 在 zh/en 间切换并回复确认；会话记忆语言偏好（新会话按用户 language_code 自动
-  // 识别）。运行器经 registry.languageRunner 注入：菜单插件安装早于本函数，但
-  // appendButton 在点击时才查找同一注册表对象，注入顺序不影响真实执行。
-  registry.languageRunner = async (ctx) => {
-    const from = ctx.from;
-    if (!from || from.is_bot) return;
-    const next: TgApiLang = langOf(ctx as BotContext) === "zh" ? "en" : "zh";
-    (ctx as BotContext).session.tgapiLang = next;
-    await ctx.reply(TGAPI_SYSTEM_TEXTS[next].languageHelp(next));
-    console.log(
-      `TGAPI bot #${botId} language switched via menu button: user ${from.id} -> ${next}`,
-    );
-  };
 
   // 「🔐 授权认证」内嵌按钮：私聊 force-reply 要求在输入框输入验证码；
   // 群组引导私聊完成（验证码绝不在群里输入，避免泄露给群成员）

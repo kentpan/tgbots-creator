@@ -95,7 +95,7 @@ export async function startMenuVerifyFlow(ctx: BotContext, verify: MenuVerifyCon
     ? await getVerificationMethod(BigInt(methodId))
     : null;
   if (!method || !method.enabled) {
-    await ctx.reply("⚠️ 该按钮绑定的验证方法不存在或已停用，请联系管理员检查「验证方式」配置。");
+    await ctx.reply("⚠️ 该验证暂不可用，请稍后重试。");
     return;
   }
   const apiConfig = parseCodeApiConfig(method.config);
@@ -103,7 +103,7 @@ export async function startMenuVerifyFlow(ctx: BotContext, verify: MenuVerifyCon
     console.error(
       `Menu verify button: method ${method.id} (${method.name}) has invalid code API config`,
     );
-    await ctx.reply("⚠️ 该按钮绑定的验证方法配置异常，请联系管理员检查「验证方式」配置。");
+    await ctx.reply("⚠️ 该验证暂不可用，请稍后重试。");
     return;
   }
 
@@ -248,13 +248,13 @@ async function handleMenuVerifyAnswer(ctx: BotContext, code: string): Promise<vo
     : null;
   if (!method || !method.enabled) {
     clearState();
-    await ctx.reply("⚠️ 绑定的验证方法已失效，请重新点击菜单按钮发起验证或联系管理员。");
+    await ctx.reply("⚠️ 该验证已失效，请重新点击按钮发起验证。");
     return;
   }
   const apiConfig = parseCodeApiConfig(method.config);
   if (!apiConfig) {
     clearState();
-    await ctx.reply("⚠️ 绑定的验证方法配置异常，请联系管理员检查「验证方式」配置。");
+    await ctx.reply("⚠️ 该验证暂不可用，请稍后重试。");
     return;
   }
   const result = await verifyCodeExternally(

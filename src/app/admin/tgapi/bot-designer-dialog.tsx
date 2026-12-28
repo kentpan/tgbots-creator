@@ -4,6 +4,7 @@ import { useEffect, useCallback, useMemo, useRef, useState } from "react";
 import { TgapiProxyConfigSection } from "@/components/admin/tgapi-proxy-config-section";
 import { ListTree } from "lucide-react";
 import { EditorMobileSwitch } from "@/components/admin/editor-mobile-switch";
+import { GateUnlockSwitches } from "@/components/admin/gate-unlock-switches";
 import {
   Dialog,
   DialogContent,
@@ -124,9 +125,10 @@ export function TgApiMenuKeyboardDialog({
     gateMenuRequired: boolean;
     gateKeyboardRequired: boolean;
     gateCommandsRequired: boolean;
+    gateCommandsRelock: boolean;
   } => {
     if (!botInfo) {
-      return { uiMode: "inline", commandsEnabled: false, gateMenuRequired: false, gateKeyboardRequired: false, gateCommandsRequired: false };
+      return { uiMode: "inline", commandsEnabled: false, gateMenuRequired: false, gateKeyboardRequired: false, gateCommandsRequired: false, gateCommandsRelock: false };
     }
     const hasMenuConfig = countMenuStats(parseBotMenuConfig(botInfo.menuConfig).root).buttons > 0;
     const feature = parseBotFeatureConfig(botInfo.config, hasMenuConfig);
@@ -142,6 +144,7 @@ export function TgApiMenuKeyboardDialog({
       gateMenuRequired: feature.gateMenuRequired === true,
       gateKeyboardRequired: feature.gateKeyboardRequired === true,
       gateCommandsRequired: feature.gateCommandsRequired === true,
+      gateCommandsRelock: feature.gateCommandsRelock === true,
     };
   };
   const initialUi = readUiDraft(bot);
@@ -150,6 +153,7 @@ export function TgApiMenuKeyboardDialog({
   const [gateMenuRequired, setGateMenuRequired] = useState(initialUi.gateMenuRequired);
   const [gateKeyboardRequired, setGateKeyboardRequired] = useState(initialUi.gateKeyboardRequired);
   const [gateCommandsRequired, setGateCommandsRequired] = useState(initialUi.gateCommandsRequired);
+  const [gateCommandsRelock, setGateCommandsRelock] = useState(initialUi.gateCommandsRelock);
   // 3️⃣ APP 创建参数 / 4️⃣ 消息配置 可折叠(默认收起, 参考 TGAPI代理模块)
   const [appParamsOpen, setAppParamsOpen] = useState(false);
   const [msgConfigOpen, setMsgConfigOpen] = useState(false);
@@ -162,6 +166,7 @@ export function TgApiMenuKeyboardDialog({
       setGateMenuRequired(draft.gateMenuRequired);
       setGateKeyboardRequired(draft.gateKeyboardRequired);
       setGateCommandsRequired(draft.gateCommandsRequired);
+      setGateCommandsRelock(draft.gateCommandsRelock);
     }
   }, [defaultOpen, open, bot]);
 
@@ -358,8 +363,6 @@ export function TgApiMenuKeyboardDialog({
         draft.action = { type: "submenu" };
       } else if (type === "back") {
         draft.action = { type: "back" };
-      } else if (type === "language") {
-        draft.action = { type: "language" };
       } else if (type === "reply") {
         draft.action = { type: "reply", text: "你好！", content: { type: "text", text: "你好！", mediaUrl: "", items: [] } };
       } else if (type === "url") {
@@ -464,6 +467,7 @@ export function TgApiMenuKeyboardDialog({
           <input type="hidden" name="gate_menu_required" value={gateMenuRequired ? "1" : "0"} />
           <input type="hidden" name="gate_keyboard_required" value={gateKeyboardRequired ? "1" : "0"} />
           <input type="hidden" name="gate_commands_required" value={gateCommandsRequired ? "1" : "0"} />
+          <input type="hidden" name="gate_commands_relock" value={gateCommandsRelock ? "1" : "0"} />
           <input type="hidden" name="custom_keyboard" value={kbPayload} />
           <input type="hidden" name="privacyMode" value={privacyMode ? "1" : "0"} />
           <input type="hidden" name="commandIds" value={JSON.stringify(selectedCommandIds)} />
@@ -878,17 +882,16 @@ export function TgApiMenuKeyboardDialog({
                     {/* —— 平铺：指令菜单配置 —— */}
                     {commandsEnabled ? (
                       <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-muted/10 p-3">
-                        <div className="flex items-center justify-between">
-                          <p className="text-sm font-semibold">📋 指令菜单配置（指令注册唯一来源，部署后同步 Telegram；仿真屏输入框左侧「菜单」按钮）</p>
-                          <div className="flex items-center gap-2 rounded-md border bg-background px-3 py-1.5">
-                            <span className="text-xs font-medium">🔒 门禁解锁（使用指令前先验证）</span>
-                            <Switch
-                              checked={gateCommandsRequired}
-                              onCheckedChange={setGateCommandsRequired}
-                              aria-label="指令菜单门禁解锁"
-                            />
-                          </div>
-                        </div>
+                        <p className="text-sm font-semibold">📋 指令菜单配置（指令注册唯一来源，部署后同步 Telegram；仿真屏输入框左侧「菜单」按钮）</p>
+                        <GateUnlockSwitches
+                          unlock={gateCommandsRequired}
+                          relock={gateCommandsRelock}
+                          onChange={({ unlock, relock }) => {
+                            setGateCommandsRequired(unlock);
+                            setGateCommandsRelock(relock);
+                          }}
+                          ariaPrefix="指令菜单："
+                        />
                         <CommandMenuConfigFields
                           privacyMode={privacyMode}
                           onPrivacyModeChange={setPrivacyMode}
@@ -928,7 +931,6 @@ export function TgApiMenuKeyboardDialog({
                     showMenuInPrivate={sim.simView === "private" && uiMode === "inline"}
                     replyKeyboard={uiMode === "keyboard" ? currentKb : undefined}
                     onTgApiFunc={sim.onTgApiFunc}
-                    onLanguageToggle={sim.onLanguageToggle}
                     commands={commandsEnabled ? configuredCommands : undefined}
                     systemNote={
                       sim.simView === "group"

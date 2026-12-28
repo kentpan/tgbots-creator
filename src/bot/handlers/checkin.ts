@@ -42,7 +42,7 @@ export function resolveGroupOpsGate(
   panel: "checkin" | "keywords" | "moderation",
 ): string | null {
   if (ctx.botId === undefined || !ctx.botFeature) {
-    return "⚠️ 本机器人未启用群管家套件：请在 TGuard 管理后台「机器人 → 功能配置」开启对应面板。";
+    return "⚠️ 该功能暂未启用。";
   }
   if (!ctx.botFeature[panel]?.enabled) {
     return "⚠️ 本机器人未开启该功能面板：请联系管理员在后台「功能配置」中开启。";

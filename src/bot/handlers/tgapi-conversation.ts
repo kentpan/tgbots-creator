@@ -40,6 +40,7 @@ import {
   type TgApiBotConfig,
   type TgApiLang,
 } from "@/services/tgapi-config";
+import { resolveTgApiLanguageValue } from "@/services/tgapi-language";
 import type { TgOrgScrapeResult } from "@/services/my-telegram-org";
 import {
   createTgApiApp,
@@ -151,6 +152,7 @@ function parseBotFeatureConfigFallback(): BotFeatureConfig {
     gateMenuRequired: false,
     gateKeyboardRequired: false,
     gateCommandsRequired: false,
+    gateCommandsRelock: false,
     commands: { enabled: false, commandIds: [] },
     keyboard: { enabled: false },
     gate: { enabled: false, verificationMethodId: null },
@@ -414,7 +416,6 @@ async function tgapiMainFlow(
       if (button.action.type === "tgapi_func") {
         return { func: button.action.tgapi_func ?? "start", action: button.action };
       }
-      if (button.action.type === "language") return { func: "language" };
       // v2.3 通用动作（与消息内嵌按钮同一 MenuButtonAction 模型）：标记 generic，
       // 由 dispatchGenericKeyboardAction 按 ReplyKeyboard 语义真实承载
       return { func: "generic", action: button.action };
@@ -453,7 +454,7 @@ async function tgapiMainFlow(
           return;
         }
         await evt.reply(
-          `⚠️ 指令 /${target || "（未指定）"} 不存在或未在「⌨️ 指令菜单」中勾选：请在机器人管理页勾选后保存。`,
+          `⚠️ 指令 /${target || "（未指定）"} 暂不可用，请稍后重试。`,
         );
         return;
       }
@@ -465,7 +466,7 @@ async function tgapiMainFlow(
       case "url": {
         const url = (action.url ?? "").trim();
         if (!/^https?:\/\//.test(url) || !chatId) {
-          await evt.reply("⚠️ 该按钮的链接地址未配置或不合法，请联系管理员检查按钮配置。");
+          await evt.reply("⚠️ 该按钮链接地址暂不可用，请稍后重试。");
           return;
         }
         await evt.api.sendMessage(chatId, action.text || label, {
@@ -476,7 +477,7 @@ async function tgapiMainFlow(
       case "web_app": {
         const url = (action.url ?? "").trim();
         if (!/^https:\/\//.test(url) || !chatId) {
-          await evt.reply("⚠️ WebApp 地址必须为 https，请联系管理员检查按钮配置。");
+          await evt.reply("⚠️ 该按钮暂不可用，请稍后重试。");
           return;
         }
         if (evt.chat?.type === "private") {
@@ -1223,12 +1224,16 @@ async function tgapiMainFlow(
           break;
         }
         case "language": {
-          const next: TgApiLang = lang === "zh" ? "en" : "zh";
+          const target = resolveTgApiLanguageValue(action?.tgapi_value);
+          if (!target) {
+            await evt.reply("⚠️ 暂时无法切换语言，请稍后重试。");
+            break;
+          }
           await conversation.external((outside) => {
-            outside.session.tgapiLang = next;
+            outside.session.tgapiLang = target;
           });
-          lang = next;
-          await evt.reply(TGAPI_SYSTEM_TEXTS[next].languageHelp(next));
+          lang = target;
+          await evt.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
           break;
         }
         case "help": {

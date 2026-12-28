@@ -71,12 +71,6 @@ export type MenuCommandRunner = (ctx: Context) => Promise<void>;
 export interface MenuCommandRegistry {
   runners: Map<string, MenuCommandRunner>;
   /**
-   * 语言切换运行器（v2.1.14）：菜单按钮 action.type="language" 点击时调用。
-   * 由 TGAPI 申请机器人在能力注册阶段注入（语言切换已从 /language 指令改为
-   * 消息内嵌按钮）；其他机器人类型不注入 —— 点击时回复明确提示，绝不静默。
-   */
-  languageRunner?: MenuCommandRunner;
-  /**
    * TGAPI 内置功能执行器（v2.1.16）：菜单按钮 action.type="tgapi_func" 点击时调用，
    * 由 TGAPI 申请机器人在能力注册阶段注入（10 个固定指令统一入口）。
    * 按钮级配置（unlock 门禁开关 / value 平台值 / response 响应文案 /
@@ -137,7 +131,12 @@ function appendButton(
   // v2.3 门禁前置（功能配置面板开关 或 按钮级 gateRequired）：未解锁点击 → 私聊解锁挑战。
   // 导航类按钮（子菜单/返回）与 Telegram 原生按钮（url/webApp/switchInline）不拦截 ——
   // 原生按钮点击由 Telegram 客户端直接处理，机器人无法介入（如实限制，不做假拦截）。
-  const gateRequired = gate !== undefined && (gate.panelRequired || action.gateRequired === true);
+  const usesTgApiGate = action.type === "tgapi_func";
+  const gateRequired =
+    gate !== undefined &&
+    (gate.panelRequired ||
+      action.gateRequired === true ||
+      (!usesTgApiGate && (action.tgapi_unlock === true || action.tgapi_relock === true)));
   const withGate = (handler: (ctx: Context) => void | Promise<void>): (ctx: Context) => Promise<void> => {
     if (!gateRequired) {
       return async (ctx) => {
@@ -146,7 +145,7 @@ function appendButton(
     }
     return async (ctx) => {
       const { ensureGateUnlocked } = await import("@/bot/composers/gate");
-      const { getBot } = await import("@/database/operations");
+      const { consumeTgApiUnlock, getBot } = await import("@/database/operations");
       const { parseBotFeatureConfig } = await import("@/services/bot-feature-config");
       const botRow = await getBot(gate.botId);
       if (!botRow) {
@@ -157,6 +156,12 @@ function appendButton(
       const ok = await ensureGateUnlocked(gate.botId, feature, ctx as unknown as BotContext);
       if (!ok) return;
       await handler(ctx);
+      if (action.tgapi_relock === true && ctx.from) {
+        const consumed = await consumeTgApiUnlock(gate.botId, BigInt(ctx.from.id));
+        if (!consumed) {
+          console.warn(`[gate] bot #${gate.botId} button relock consumption found no active unlock for user ${ctx.from.id}`);
+        }
+      }
     };
   };
   switch (action.type) {
@@ -167,7 +172,7 @@ function appendButton(
         return;
       }
       menu.text(button.text, (ctx) =>
-        ctx.reply("⚠️ 该按钮链接地址不合法，请在管理后台菜单设计器中补全"),
+        ctx.reply("⚠️ 该按钮链接地址暂不可用，请稍后重试。"),
       );
       return;
     }
@@ -178,7 +183,7 @@ function appendButton(
         return;
       }
       menu.text(button.text, (ctx) =>
-        ctx.reply("⚠️ 该按钮 Mini App 地址不合法，请在管理后台菜单设计器中补全"),
+        ctx.reply("⚠️ 该按钮暂不可用，请稍后重试。"),
       );
       return;
     }
@@ -208,22 +213,9 @@ function appendButton(
           return;
         }
         await ctx.reply(
-          `⚠️ 指令 /${commandName || "（未指定）"} 不存在或未在「指令菜单」中勾选：请在机器人管理页打开「⌨️ 指令菜单」，勾选该指令并保存。`,
+          `⚠️ 指令 /${commandName || "（未指定）"} 暂不可用，请稍后重试。`,
         );
       }));
-      return;
-    }
-    case "language": {
-      // v2.1.14：语言切换按钮（TGAPI 申请机器人）—— 原 /language 指令按钮化，
-      // 管理端在「消息内嵌按钮」配置；运行器由 TGAPI 实例注入 registry.languageRunner，
-      // 点击时查找（注入晚于菜单安装，同一注册表对象引用）。未注入时明确提示。
-      menu.text(button.text, async (ctx) => {
-        if (registry?.languageRunner) {
-          await registry.languageRunner(ctx);
-          return;
-        }
-        await ctx.reply("⚠️ 语言切换按钮仅 TGAPI 申请机器人支持：请在机器人配置中启用 TGAPI 申请。");
-      });
       return;
     }
     case "tgapi_func": {
@@ -264,7 +256,7 @@ function appendButton(
       const verify = action.verify;
       if (!verify?.method_id) {
         menu.text(button.text, (ctx) =>
-          ctx.reply("⚠️ 该按钮还没有绑定验证方法，请在管理后台菜单设计器中配置"),
+          ctx.reply("⚠️ 该验证暂不可用，请稍后重试。"),
         );
         return;
       }

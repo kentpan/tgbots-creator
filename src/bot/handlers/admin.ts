@@ -69,7 +69,7 @@ export async function cmdStart(ctx: BotContext): Promise<void> {
       return;
     }
     if (!inviteLink) {
-      await ctx.reply("⚠️ 该群组还没有可用的入群链接（管理员未创建），请联系管理员在后台「邀请链接」面板创建后再试。");
+      await ctx.reply("⚠️ 该群组暂无可用的入群链接，请联系管理员后再试。");
       return;
     }
     const title = settings.chatTitle ?? "群组";

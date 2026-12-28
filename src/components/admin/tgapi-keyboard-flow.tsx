@@ -5,8 +5,10 @@ import { TgSimulator, type TgSimulatorHandle } from "@/components/admin/tg-simul
 import type {
   CustomKeyboardButton,
   CustomKeyboardConfig,
+  CustomKeyboardRow,
 } from "@/services/custom-keyboard";
-import { TGAPI_PLATFORM_SUBMENU_ROWS } from "@/services/custom-keyboard";
+import { resolveTgApiLanguageValue } from "@/services/tgapi-language";
+import { findKeyboardButtonByText, TGAPI_PLATFORM_SUBMENU_ROWS } from "@/services/custom-keyboard";
 import {
   isValidTgApiPlatformValue,
   renderMenuTemplate,
@@ -137,7 +139,7 @@ function slotText(template: { zh: string; en: string } | undefined, lang: TgApiL
   );
 }
 
-type KbMode = "none" | "main" | "contact" | "platform";
+type KbMode = "none" | "custom" | "contact" | "platform";
 
 export function TgApiKeyboardFlowSim({
   cfg,
@@ -162,16 +164,24 @@ export function TgApiKeyboardFlowSim({
   const [lang, setLang] = useState<TgApiLang>("zh");
   const [platform, setPlatform] = useState("");
   const [kbMode, setKbMode] = useState<KbMode>("none");
+  const [kbRows, setKbRows] = useState<CustomKeyboardRow[]>([]);
+  const [kbStack, setKbStack] = useState<CustomKeyboardRow[][]>([]);
 
   const append = (from: "bot" | "user" | "system", text: string): number =>
     simRef.current?.appendMessage("dm", { from, text }) ?? 0;
   const sys = (): (typeof TGAPI_SYSTEM_TEXTS)[TgApiLang] => TGAPI_SYSTEM_TEXTS[lang];
   const texts = () => resolveTgApiTexts(cfg, lang);
 
+  const showMainKeyboard = (): void => {
+    setKbRows(keyboard.root.rows);
+    setKbStack([]);
+    setKbMode("custom");
+  };
+
   /** 主键盘消息（对应运行端 sendMenu：start 文案 + 主键盘 markup） */
   const sendMenu = (): void => {
     append("bot", texts().start);
-    setKbMode("main");
+    showMainKeyboard();
   };
 
   /** 按钮槽位模板消息（{{变量}} 按仿真上下文解析；空模板不发送，对应 replyTemplate） */
@@ -316,10 +326,10 @@ export function TgApiKeyboardFlowSim({
           api_id: SIM_DEMO_INFO.appId,
           api_hash: SIM_DEMO_INFO.apiHash,
         });
-        setKbMode("main");
+        showMainKeyboard();
       } else {
         append("bot", texts().start);
-        setKbMode("main");
+        showMainKeyboard();
       }
       flowNow.stage = "menu";
     }, 1200);
@@ -375,9 +385,13 @@ export function TgApiKeyboardFlowSim({
       return;
     }
     if (func === "language") {
-      const next: TgApiLang = lang === "zh" ? "en" : "zh";
-      setLang(next);
-      append("bot", TGAPI_SYSTEM_TEXTS[next].languageHelp(next));
+      const target = resolveTgApiLanguageValue(action?.tgapi_value);
+      if (!target) {
+        append("bot", "⚠️ 暂时无法切换语言，请稍后重试。");
+        return;
+      }
+      setLang(target);
+      append("bot", TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
       return;
     }
     if (func === "help") {
@@ -411,24 +425,27 @@ export function TgApiKeyboardFlowSim({
   const dispatchMenuAction = (text: string): void => {
     const flow = flowRef.current;
     let matched: CustomKeyboardButton | undefined;
-    for (const row of keyboard.root.rows) {
+    for (const row of kbRows) {
       for (const button of row.buttons) {
         if (button.kind === "text" && button.text.trim() === text) matched = button;
       }
     }
+    if (!matched) matched = findKeyboardButtonByText(keyboard, text)?.button;
     let func: string | null = null;
     let action: MenuButtonAction | undefined;
     if (matched?.action) {
       if (matched.action.type === "tgapi_func") {
         func = matched.action.tgapi_func ?? "start";
         action = matched.action;
-      } else if (matched.action.type === "language") {
-        func = "language";
       } else {
         // v2.3 通用动作：与运行端 dispatchGenericKeyboardAction 同一语义的仿真预览
+        // （用户消息已由按钮点击/输入框路径显示，此处不再重复追加）
         const genericAction = matched.action;
-        append("user", text);
-        if (genericAction.gateRequired === true) {
+        if (
+          genericAction.tgapi_unlock === true ||
+          genericAction.tgapi_relock === true ||
+          genericAction.gateRequired === true
+        ) {
           append("bot", "🔒 已开启「门禁解锁」：真实端未解锁用户点击先收到验证挑战，解锁后重新点击执行。");
         }
         if (genericAction.type === "reply") {
@@ -444,15 +461,27 @@ export function TgApiKeyboardFlowSim({
         } else if (genericAction.type === "switch_inline" || genericAction.type === "switch_inline_current") {
           append("bot", `⌨️ 预填内容：${genericAction.switch_query || "（未配置）"}`);
         } else if (genericAction.type === "submenu") {
-          append("bot", "📂 进入子菜单：真实端机器人发送子菜单键盘替换当前键盘（保存并部署后生效）。");
+          if (matched?.submenu) {
+            setKbStack((prev) => [...prev, kbRows]);
+            setKbRows(matched.submenu!.rows);
+            setKbMode("custom");
+            append("bot", "📂 已进入子菜单键盘（与部署后真实行为一致）。");
+          } else {
+            append("bot", "📂 该按钮还没有配置子菜单键盘。");
+          }
         } else if (genericAction.type === "back") {
-          append("bot", "🔙 返回上一级：真实端机器人发送上一级键盘替换当前键盘（保存并部署后生效）。");
+          if (kbStack.length > 0) {
+            setKbRows(kbStack[kbStack.length - 1]);
+            setKbStack((prev) => prev.slice(0, -1));
+          } else {
+            showMainKeyboard();
+          }
+          append("bot", "🔙 已返回上一级键盘（与部署后真实行为一致）。");
         } else {
           append("bot", "（该按钮未配置点击后的交互：机器人不会响应）");
         }
         return;
       }
-      // （保留原注释位：TGAPI 固定指令与语言切换继续走下方 func 分派）
     } else {
       func = COMMAND_FUNC_MAP[text] ?? null;
     }
@@ -460,8 +489,8 @@ export function TgApiKeyboardFlowSim({
       append("bot", texts().unknownInputHint);
       return;
     }
-    // —— 通用门禁中间件步（对应运行端 tgapi_unlock 检查）：声明门禁且未解锁 → 先过门禁 ——
-    if (action?.tgapi_unlock === true && !flow.unlocked) {
+    // —— 通用门禁中间件步（对应运行端 tgapi_unlock / tgapi_relock 检查）——
+    if ((action?.tgapi_unlock === true || action?.tgapi_relock === true) && !flow.unlocked) {
       startGate(func, action);
       return;
     }
@@ -602,7 +631,7 @@ export function TgApiKeyboardFlowSim({
         }),
       );
       flow.stage = "menu";
-      setKbMode("main");
+      showMainKeyboard();
       return;
     }
   };
@@ -630,7 +659,7 @@ export function TgApiKeyboardFlowSim({
 
   // 当前展示的底部键盘（none=已移除；contact/platform=流程切换的临时键盘）
   const replyKeyboard = useMemo<CustomKeyboardConfig | undefined>(() => {
-    if (kbMode === "main") return keyboard;
+    if (kbMode === "custom") return { ...keyboard, root: { rows: kbRows } };
     if (kbMode === "contact") {
       // v2.3.1：按需求移除「共享我的手机号」按钮，手机号阶段只保留「取消」。
       const cancelLabel = texts().cancelLabel;
@@ -670,7 +699,7 @@ export function TgApiKeyboardFlowSim({
       };
     }
     return undefined;
-  }, [kbMode, keyboard, lang, platform]);
+  }, [kbMode, kbRows, keyboard, lang, platform]);
 
   // 弹窗每次挂载：空聊天 + 启动指引（与真实部署一致：私聊发送 /start 才启动）
   useEffect(() => {

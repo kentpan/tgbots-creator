@@ -888,6 +888,7 @@ export async function saveBotFeatureConfigAction(formData: FormData): Promise<vo
     gate_menu_required: "gateMenuRequired",
     gate_keyboard_required: "gateKeyboardRequired",
     gate_commands_required: "gateCommandsRequired",
+    gate_commands_relock: "gateCommandsRelock",
   };
   const readFlag = (key: string): void => {
     const raw = formData.get(key);
@@ -921,6 +922,7 @@ export async function saveBotFeatureConfigAction(formData: FormData): Promise<vo
   readGateFlag("gate_menu_required");
   readGateFlag("gate_keyboard_required");
   readGateFlag("gate_commands_required");
+  readGateFlag("gate_commands_relock");
 
   // —— 通用门禁（bots.config.gate）：绑定验证方式（v2.3 星星解锁已移除，固定验证码解锁） ——
   if (formData.has("gate_enabled")) {

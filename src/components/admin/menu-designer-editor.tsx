@@ -9,8 +9,8 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
+import { GateUnlockSwitches } from "@/components/admin/gate-unlock-switches";
 import { MediaUploadButton } from "@/components/admin/media-upload-button";
 import { SelfContainedTabs } from "@/components/admin/self-contained-tabs";
 import { TgApiUnlockMethodBinding } from "@/components/admin/tgapi-unlock-api-config";
@@ -77,16 +77,13 @@ export const ACTION_OPTIONS: { value: MenuActionType; label: string }[] = [
   { value: "switch_inline_current", label: "在当前聊天输入框预填内容" },
 ];
 
-/** TGAPI 机器人专属交互：通用项 + 语言切换（原 menu-designer-dialog 的 TGAPI_ACTION_OPTIONS） */
-const TGAPI_EXTRA_ACTION_OPTIONS: { value: MenuActionType; label: string }[] = [
-  ...ACTION_OPTIONS,
-  { value: "language", label: "语言切换（中文/English，点击即切换）" },
-];
+/** TGAPI 机器人非设计器形态：通用交互选项 */
+const TGAPI_EXTRA_ACTION_OPTIONS: { value: MenuActionType; label: string }[] = ACTION_OPTIONS;
 
 /**
  * TGAPI 弹窗交互选项（isTgApi 且由 TGAPI 弹窗挂载时使用）：
  * TGAPI 固定指令列表（TGAPI_MENU_FUNCS）前置，通用项文案与机器人管理页逐字一致。
- * 通用交互只保留 TGAPI 真实端真实支持的能力（子菜单/返回/URL/回复/语言切换）。
+ * 通用交互只保留 TGAPI 真实端真实支持的能力（子菜单/返回/URL/回复）。
  */
 export const TGAPI_INTERACTION_OPTIONS: { value: string; label: string }[] = [
   ...TGAPI_MENU_FUNCS.map((item) => ({
@@ -97,7 +94,6 @@ export const TGAPI_INTERACTION_OPTIONS: { value: string; label: string }[] = [
   { value: "back", label: "返回上一级菜单" },
   { value: "url", label: "打开链接（URL 按钮）" },
   { value: "reply", label: "发送一条消息（文本/图文/视频/相册）" },
-  { value: "language", label: "语言切换（中文/English，点击即切换）" },
 ];
 
 /** TGAPI 指令消息槽位 key → MenuButtonAction 字段名 */
@@ -543,6 +539,20 @@ export function NodeEditor({
 
             {row.buttons
               .filter((button) => button.submenu)
+              // tag 切换：仅展开当前选中按钮（或其子树内选中）的子菜单，未选中的不平铺
+              .filter((button) => {
+                const subPath = [...path, button.id];
+                const selectedSelf =
+                  selected &&
+                  selected.path.join("/") === path.join("/") &&
+                  selected.buttonId === button.id;
+                const selectedInside = Boolean(
+                  selected &&
+                  selected.path.length >= subPath.length &&
+                  subPath.every((id, index) => selected.path[index] === id),
+                );
+                return Boolean(selectedSelf || selectedInside);
+              })
               .map((button) => (
                 <div key={`sub-${button.id}`} className="ml-6 mt-3 border-l-2 border-primary/30 pl-4">
                   <NodeEditor
@@ -652,28 +662,19 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
         </div>
       </div>
 
-      {/* v2.3 门禁解锁（全交互类型通用，每按钮可选）：未解锁用户点击先完成门禁验证，
-          解锁一次对该机器人所有门禁入口永久生效（验证方式在功能配置弹窗「门禁解锁」面板配置） */}
-      <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
-        <div className="min-w-0 pr-3">
-          <p className="text-sm font-medium">🔒 门禁解锁（点击先验证）</p>
-          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-            开启：未解锁用户点击该按钮时先完成门禁验证，通过后重新点击即执行本按钮功能
-            （解锁一次永久有效，对该机器人的所有门禁入口通用）。验证方式在
-            「功能配置 → 门禁解锁」面板配置；不开启 = 点击直接执行。
-          </p>
-        </div>
-        <Switch
-          checked={action.gateRequired === true}
-          onCheckedChange={(checked) =>
-            update((draft) => {
-              if (checked) draft.action.gateRequired = true;
-              else delete draft.action.gateRequired;
-            })
-          }
-          aria-label="门禁解锁"
-        />
-      </div>
+      <GateUnlockSwitches
+        unlock={action.tgapi_unlock === true}
+        relock={action.tgapi_relock === true}
+        onChange={({ unlock, relock }) =>
+          update((draft) => {
+            delete draft.action.gateRequired;
+            if (unlock) draft.action.tgapi_unlock = true;
+            else delete draft.action.tgapi_unlock;
+            if (relock) draft.action.tgapi_relock = true;
+            else delete draft.action.tgapi_relock;
+          })
+        }
+      />
 
       {action.type === "reply" ? (
         <ContentEditor
@@ -737,13 +738,6 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
         </p>
       ) : null}
 
-      {action.type === "language" ? (
-        <p className="text-sm text-muted-foreground">
-          语言切换按钮（TGAPI 申请机器人）：点击后在 中文/English 之间切换并回复切换结果；
-          语言偏好按会话记忆，新会话按用户 Telegram 语言自动识别。
-        </p>
-      ) : null}
-
       {action.type === "command" ? (
         <div className="space-y-1">
           <label className="block text-sm font-medium">要执行的指令</label>
@@ -795,55 +789,27 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
             </div>
           ) : null}
 
-          {/* 首次对话解锁门禁（TGAPI 每按钮可选） */}
-          <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
-            <div className="min-w-0 pr-3">
-              <p className="text-sm font-medium">🔒 首次对话解锁门禁</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                开启：未解锁用户点击该按钮时先进入验证码验证流程，通过后自动执行本按钮功能
-                （解锁一次永久有效，任意按钮通过验证后所有按钮不再需要验证）。
-                「指令 /createapi : 创建API」类按钮建议开启。
+          {/* 语言指令：自由输入目标语言值（中文/Chinese、English/英文，不区分大小写） */}
+          {funcDef.func === "language" ? (
+            <div className="space-y-1 rounded-md border bg-background px-3 py-2">
+              <label className="block font-medium">绑定的语言值（tgapi_value）</label>
+              <input
+                value={action.tgapi_value ?? ""}
+                onChange={(event) =>
+                  update((draft) => {
+                    const value = event.target.value.slice(0, 32);
+                    if (value) draft.action.tgapi_value = value;
+                    else delete draft.action.tgapi_value;
+                  })
+                }
+                placeholder="中文 / Chinese / English / 英文"
+                className="flex h-10 w-full rounded-md border border-input bg-background px-3"
+              />
+              <p className="leading-relaxed text-muted-foreground">
+                点击后按该值切换语言：中文或 Chinese 切换为中文，English 或英文切换为 English（不区分大小写）。
               </p>
             </div>
-            <Switch
-              checked={action.tgapi_unlock === true}
-              onCheckedChange={(checked) =>
-                update((draft) => {
-                  if (checked) {
-                    // 与「申请成功后需再次解锁」互斥：开启本项时关闭对方
-                    draft.action.tgapi_unlock = true;
-                    delete draft.action.tgapi_relock;
-                  } else delete draft.action.tgapi_unlock;
-                })
-              }
-              aria-label="首次对话解锁门禁"
-            />
-          </div>
-
-          {/* 申请成功后需再次解锁（TGAPI 每按钮可选；与首次对话解锁门禁互斥） */}
-          <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
-            <div className="min-w-0 pr-3">
-              <p className="text-sm font-medium">🔁 申请成功后需再次解锁</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                开启：本按钮申请成功后删除该用户的解锁记录，下次申请必须重新过门禁
-                （每次解锁只允许成功申请一次）。与「首次对话解锁门禁」互斥，不能同时开启；
-                两个开关可以同时关闭（点击不验证，成功后也不重新锁定）。
-              </p>
-            </div>
-            <Switch
-              checked={action.tgapi_relock === true}
-              onCheckedChange={(checked) =>
-                update((draft) => {
-                  if (checked) {
-                    // 与「首次对话解锁门禁」互斥：开启本项时关闭对方
-                    draft.action.tgapi_relock = true;
-                    delete draft.action.tgapi_unlock;
-                  } else delete draft.action.tgapi_relock;
-                })
-              }
-              aria-label="申请成功后需再次解锁"
-            />
-          </div>
+          ) : null}
 
           {/* 指令消息配置（v2.1.16）：把该指令的发送/成功/失败消息剥离为可配置模板（双语 {{变量}}） */}
           {funcDef.slots.length > 0 ? (

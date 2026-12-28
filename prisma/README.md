@@ -161,3 +161,10 @@
 - 行为变化：门禁验证码连续 3 次核验失败（网络错误不计）→ 封禁 30 分钟（用户侧中性文案）；无定时任务 —— 过期为懒判定，仅两处改写状态：用户再次验证时（checkTgApiGateBan）与管理后台打开解锁用户列表时（listTgApiGateBans 内先 expire-due）；管理后台解锁面板新增「风控用户」表（状态 风控30分钟/已过期/已解除 + 操作栏「解除风控」）；解锁台账状态文案「有效」更名「已解锁」；门禁外部核验失败的用户侧消息统一为「核验未通过：验证码无效」（上游原始原因仅进服务端日志）。
 - 迁移文件：`prisma/sql-upgrade-v4.0.6.sql`（CREATE IF NOT EXISTS + IF NOT EXISTS 索引，SQLite 与 D1 共用，幂等可重跑）。
 - 验证：本地 SQLite 副本应用迁移两次（第二次零变化）；`npx tsc --noEmit` / ESLint 通过；门禁 3 次失败封禁 → 到期懒判定 → 手动解除全链路实测见 worklog。
+
+## v4.0.7
+
+- Schema：无表/列/索引结构变更；`bot_commands` 内置指令字典新增 `/empty`（`empty` / 无指令菜单），`src/database/bootstrap.ts` 的 `BUILTIN_COMMANDS` 同步。
+- 数据迁移：必须更新旧库字典以使其可选中，迁移文件 `prisma/sql-upgrade-v4.0.7.sql`（`INSERT OR IGNORE` 守卫式插入，SQLite 与 D1 共用，幂等可重跑）。
+- 行为变化：选中 `/empty` 后 Telegram 指令菜单同步一律 `setMyCommands([])`（含 `/start`）；自定义键盘与内嵌按钮的「设置平台」「语言」默认配置改为自定义子菜单；`/language` 按 `tgapi_value` 策略匹配 中文/Chinese、English/英文（不区分大小写）切换；门禁解锁两项对齐为通用能力覆盖消息内嵌按钮/自定义键盘/指令菜单；运行端用户提示文案中性化。
+- 验证：`npx tsc --noEmit`、改动文件 ESLint、本地内存 SQLite 迁移幂等执行（重复两次仅 1 行 `empty`）、语言策略与默认子菜单解析断言全过；`npm run build` 因沙箱 safe-delete 批量删除阈值在 Next.js 清理 `.next` 阶段被拦截，非代码编译错误。

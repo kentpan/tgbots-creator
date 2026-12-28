@@ -30,7 +30,6 @@ export type MenuActionType =
   | "switch_inline"
   | "switch_inline_current"
   | "command"
-  | "language"
   | "tgapi_func";
 
 /**
@@ -151,7 +150,7 @@ export const TGAPI_MENU_FUNCS = [
   {
     func: "language",
     label: "指令 /language : 语言切换",
-    hint: "点击后在 中文/English 之间切换并回复确认；语言偏好按会话记忆",
+    hint: "进入语言子菜单选择目标语言；按钮绑定的 tgapi_value 匹配 中文/Chinese 或 English/英文（不区分大小写）即切换到对应语言",
     slots: [],
   },
   {
@@ -308,13 +307,13 @@ export interface MenuButtonAction {
   target?: string;
   /** tgapi_func 类型专用：TGAPI 内置功能名（见 TGAPI_MENU_FUNCS，共 9 个固定指令） */
   tgapi_func?: string;
-  /** tgapi_func=platform 专用：按钮绑定的平台值（android/ios/wp/bb/desktop/web/ubp/other） */
+  /** tgapi_func=platform 为平台值（android/ios/...），tgapi_func=language 为目标语言值（中文/Chinese/English/英文 等） */
   tgapi_value?: string;
-  /** tgapi_func 类型专用：首次对话解锁门禁（true=未解锁用户点击先进入验证码验证流程） */
+  /** 首次对话解锁门禁（通用能力，所有动作类型可用；true=未解锁用户点击先进入验证码验证流程） */
   tgapi_unlock?: boolean;
   /**
-   * tgapi_func 类型专用：申请成功后需再次解锁（true=申请成功后消费该用户的解锁台账，
-   * 下次申请必须重新过门禁；与 tgapi_unlock 互斥，不能同时开启）。
+   * 申请成功后需再次解锁（通用能力，所有动作类型可用；true=成功后消费该用户的解锁台账，
+   * 下次必须重新过门禁；与 tgapi_unlock 互斥，不能同时开启）。
    */
   tgapi_relock?: boolean;
   /** v2.3 通用门禁前置验证（所有动作类型可用）：点击先过通用门禁解锁（bots.config.gate） */
@@ -464,7 +463,31 @@ export function defaultTgApiMenuRoot(): MenuNode {
         {
           id: "btn-language",
           text: "✅ 语言",
-          action: { type: "language" },
+          action: { type: "submenu" },
+          submenu: {
+            rows: [
+              row([
+                {
+                  id: "btn-language-zh",
+                  text: "中文",
+                  action: {
+                    type: "tgapi_func",
+                    tgapi_func: "language",
+                    tgapi_value: "中文",
+                  },
+                },
+                {
+                  id: "btn-language-en",
+                  text: "English",
+                  action: {
+                    type: "tgapi_func",
+                    tgapi_func: "language",
+                    tgapi_value: "English",
+                  },
+                },
+              ]),
+            ],
+          },
         },
         {
           id: "btn-help",
@@ -520,7 +543,6 @@ const ACTION_TYPES: MenuActionType[] = [
   "switch_inline",
   "switch_inline_current",
   "command",
-  "language",
   "tgapi_func",
 ];
 
@@ -606,6 +628,8 @@ function parseAction(raw: unknown): MenuButtonAction {
   if (typeof source.target === "string") action.target = source.target;
   const verify = parseVerify(source.verify);
   if (verify) action.verify = verify;
+  if (source.tgapi_unlock === true) action.tgapi_unlock = true;
+  else if (source.tgapi_relock === true) action.tgapi_relock = true;
   // v2.1.16 TGAPI 按钮：功能名仅接受内置功能清单；响应配置中英文都空时不落库
   if (
     source.type === "tgapi_func" &&
@@ -613,16 +637,14 @@ function parseAction(raw: unknown): MenuButtonAction {
     TGAPI_MENU_FUNC_SET.has(source.tgapi_func)
   ) {
     action.tgapi_func = source.tgapi_func;
-    // 平台指令：按钮可绑定具体平台值（子菜单平台按钮）；非法值丢弃
-    if (
-      source.tgapi_func === "platform" &&
-      typeof source.tgapi_value === "string" &&
-      TGAPI_PLATFORM_VALUE_SET.has(source.tgapi_value)
-    ) {
-      action.tgapi_value = source.tgapi_value;
+    if (typeof source.tgapi_value === "string") {
+      const rawValue = source.tgapi_value.trim().slice(0, 32);
+      if (source.tgapi_func === "platform" && TGAPI_PLATFORM_VALUE_SET.has(rawValue)) {
+        action.tgapi_value = rawValue;
+      } else if (source.tgapi_func === "language" && rawValue) {
+        action.tgapi_value = rawValue;
+      }
     }
-    if (source.tgapi_unlock === true) action.tgapi_unlock = true;
-    if (source.tgapi_relock === true) action.tgapi_relock = true;
     const response = parseTgApiResponse(source.tgapi_response);
     if (response) action.tgapi_response = response;
     const success = parseTgApiResponse(source.tgapi_success);

@@ -206,7 +206,7 @@ function MenuKeyboard({
 /**
  * TgSimulator 属性（v2.1.16）：机器人管理页「消息内嵌按钮」弹窗与
  * TGAPI申请 弹窗共用同一仿真屏；TGAPI 扩展 props（showMenuInPrivate /
- * onTgApiFunc / onLanguageToggle）全部可选，不传时行为与既有版本完全一致。
+ * onTgApiFunc）全部可选，不传时行为与既有版本完全一致。
  */
 export interface BotsFactorySimulatorProps {
   config: BotMenuConfig;
@@ -238,10 +238,8 @@ export interface BotsFactorySimulatorProps {
   onOpenSettings?: () => void;
   /** v2.1.16 TGAPI 弹窗：私聊视图也渲染菜单消息+内嵌按钮键盘（机器人初始消息在私聊中） */
   showMenuInPrivate?: boolean;
-  /** v2.1.16 TGAPI 弹窗：语言切换按钮点击交给宿主（返回 true=已处理，不再显示内置提示） */
+  /** v2.1.16 TGAPI 弹窗：TGAPI 内置功能按钮点击交给宿主执行真实流程仿真 */
   onTgApiFunc?: (button: MenuButton) => void | Promise<void>;
-  /** v2.1.16 TGAPI 弹窗：语言切换按钮点击交给宿主（返回 true=已处理，不再显示内置提示） */
-  onLanguageToggle?: () => boolean;
   /** v2.2.0 自定义键盘（ReplyKeyboard）：传入后在输入框下方渲染底部键盘（样式=KeyboardButton.style）；
    *  v2.3 面板默认收起，经输入框右侧 ⌨️ 图标切换展开/收起 */
   replyKeyboard?: CustomKeyboardConfig;
@@ -293,7 +291,6 @@ export const BotsFactorySimulator = forwardRef<BotsFactorySimulatorHandle, BotsF
   onOpenSettings,
   showMenuInPrivate = false,
   onTgApiFunc,
-  onLanguageToggle,
   replyKeyboard,
   onReplyButtonClick,
   silentUserSend = false,
@@ -515,24 +512,6 @@ export const BotsFactorySimulator = forwardRef<BotsFactorySimulatorHandle, BotsF
           text: methodId
             ? `${prompt}\n\n（外部验证 API 按钮：真实 Telegram 中点击后将在输入框要求回复验证码，按绑定的验证方法真实核验）`
             : "⚠️ 该按钮还没有绑定验证方法：请在按钮配置中选择绑定的验证方法",
-          mediaUrl: "",
-          items: [],
-        },
-      });
-      return;
-    }
-    if (action.type === "language") {
-      // v2.1.16：TGAPI 弹窗可接管语言切换（仿真屏实时切换双语文案）；
-      // 未接管时显示内置提示（机器人管理页行为不变）
-      if (onLanguageToggle && onLanguageToggle()) return;
-      // v2.1.14 仿真预览：语言切换按钮（TGAPI 申请机器人）—— 真实机器人点击后
-      // 在 中文/English 之间切换并回复切换结果（语言偏好按会话记忆）
-      appendMessage({
-        from: "bot",
-        sender: botName,
-        content: {
-          type: "text",
-          text: "✅ 语言已切换 / Language switched：中文 ⇄ English\n（真实机器人点击后在 中文/English 之间切换并回复切换结果）",
           mediaUrl: "",
           items: [],
         },

@@ -15,6 +15,7 @@
 import { Keyboard, type Keyboard as KeyboardMarkup } from "grammy";
 import {
   isHttpUrl,
+  TGAPI_PLATFORM_LABELS,
   type MenuButtonAction,
   type MenuMessageContent,
 } from "@/services/menu-config";
@@ -118,7 +119,6 @@ function parseButton(
       "reply",
       "command",
       "tgapi_func",
-      "language",
       "url",
       "web_app",
       "verify",
@@ -134,7 +134,7 @@ function parseButton(
       if (typeof action.tgapi_func === "string") button.action.tgapi_func = action.tgapi_func;
       if (typeof action.tgapi_value === "string") button.action.tgapi_value = action.tgapi_value;
       if (action.tgapi_unlock === true) button.action.tgapi_unlock = true;
-      if (action.tgapi_relock === true) button.action.tgapi_relock = true;
+      else if (action.tgapi_relock === true) button.action.tgapi_relock = true;
       // v2.3 通用门禁前置（与内嵌按钮同字段）
       if (action.gateRequired === true) button.action.gateRequired = true;
       if (typeof action.url === "string" && isHttpUrl(action.url)) button.action.url = action.url;
@@ -316,13 +316,86 @@ export function defaultTgApiCustomKeyboard(): CustomKeyboardConfig {
           id: "kbrow-my-platform",
           buttons: [
             button("kbtn-my", "🗂 我的 API", "default", "my"),
-            button("kbtn-platform", "📱 设置平台", "default", "platform"),
+            {
+              id: "kbtn-platform",
+              text: "📱 设置平台",
+              kind: "text",
+              style: "default",
+              action: { type: "submenu" },
+              submenu: {
+                rows: [
+                  ...TGAPI_PLATFORM_SUBMENU_ROWS.map((pair, index) => ({
+                    id: `kbrow-platform-${index}`,
+                    buttons: pair.map((value) => ({
+                      id: `kbtn-platform-${value}`,
+                      text: TGAPI_PLATFORM_LABELS[value] ?? value,
+                      kind: "text" as const,
+                      style: "default" as const,
+                      action: {
+                        type: "tgapi_func" as const,
+                        tgapi_func: "platform",
+                        tgapi_value: value,
+                      },
+                    })),
+                  })),
+                  {
+                    id: "kbrow-platform-back",
+                    buttons: [
+                      {
+                        id: "kbtn-platform-back",
+                        text: "← 返回主键盘",
+                        kind: "text" as const,
+                        style: "default" as const,
+                        action: { type: "back" as const },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
           ],
         },
         {
           id: "kbrow-lang-help",
           buttons: [
-            button("kbtn-language", "✅ 语言", "default", "language"),
+            {
+              id: "kbtn-language",
+              text: "✅ 语言",
+              kind: "text",
+              style: "default",
+              action: { type: "submenu" },
+              submenu: {
+                rows: [
+                  {
+                    id: "kbrow-language-options",
+                    buttons: [
+                      {
+                        id: "kbtn-language-zh",
+                        text: "中文",
+                        kind: "text" as const,
+                        style: "default" as const,
+                        action: {
+                          type: "tgapi_func" as const,
+                          tgapi_func: "language",
+                          tgapi_value: "中文",
+                        },
+                      },
+                      {
+                        id: "kbtn-language-en",
+                        text: "English",
+                        kind: "text" as const,
+                        style: "default" as const,
+                        action: {
+                          type: "tgapi_func" as const,
+                          tgapi_func: "language",
+                          tgapi_value: "English",
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
             button("kbtn-help", "🆘 帮助", "default", "help"),
           ],
         },

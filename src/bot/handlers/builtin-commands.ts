@@ -511,6 +511,7 @@ export function registerBuiltinCommandHandlers(
   bot: Bot<BotContext>,
   items?: { name: string; intro?: string; description?: string }[],
   registry?: MenuCommandRegistry,
+  wrapRunner?: (name: string, runner: (ctx: BotContext) => Promise<void>) => (ctx: BotContext) => Promise<void>,
 ): void {
   const list: { name: string; intro?: string; description?: string }[] =
     items ?? Object.keys(BUILTIN_COMMAND_REGISTRY).map((name) => ({ name }));
@@ -535,6 +536,7 @@ export function registerBuiltinCommandHandlers(
         };
       }
     }
+    const gated = wrapRunner ? wrapRunner(item.name, handler) : handler;
     if (registry) {
       const adminRestricted = entry?.adminOnly === true;
       const runner: MenuCommandRunner = async (ctx) => {
@@ -542,14 +544,14 @@ export function registerBuiltinCommandHandlers(
           await ctx.reply("⚠️ 该指令仅管理员可用。");
           return;
         }
-        await handler(ctx as BotContext);
+        await gated(ctx as BotContext);
       };
       registry.runners.set(item.name, runner);
     }
     if (entry?.adminOnly) {
-      bot.command(item.name, adminOnly, handler);
+      bot.command(item.name, adminOnly, gated);
     } else {
-      bot.command(item.name, handler);
+      bot.command(item.name, gated);
     }
   }
 }

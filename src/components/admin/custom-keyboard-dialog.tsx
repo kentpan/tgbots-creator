@@ -153,6 +153,21 @@ export function CustomKeyboardDesigner({
     onConfigChange?.(config);
   }, [config, onConfigChange]);
   const [selected, setSelected] = useState<string | null>(null);
+  const [simPath, setSimPath] = useState<string[]>([]);
+  const activeSimRows = useMemo(() => {
+    let rows = config.root.rows;
+    for (const id of simPath) {
+      let found: CustomKeyboardButton | undefined;
+      for (const row of rows) {
+        for (const item of row.buttons) {
+          if (item.id === id) found = item;
+        }
+      }
+      if (!found?.submenu) return config.root.rows;
+      rows = found.submenu.rows;
+    }
+    return rows;
+  }, [config, simPath]);
 
   const mutate = (mutator: (draft: CustomKeyboardConfig) => void): void => {
     setConfig((prev) => {
@@ -261,7 +276,11 @@ export function CustomKeyboardDesigner({
       handleSimAppend("bot", "（该按钮未配置点击后的交互：机器人不会响应）");
       return;
     }
-    if (action.gateRequired === true) {
+    if (
+      action.tgapi_unlock === true ||
+      action.tgapi_relock === true ||
+      action.gateRequired === true
+    ) {
       handleSimAppend("bot", "🔒 该按钮已开启「门禁解锁」：真实端未解锁用户点击会先收到验证挑战（输码核验），解锁一次永久有效后重新点击执行本功能。");
     }
     if (action.type === "url") {
@@ -286,11 +305,17 @@ export function CustomKeyboardDesigner({
       return;
     }
     if (action.type === "submenu") {
-      handleSimAppend("bot", "📂 进入子菜单：真实端机器人发送子菜单键盘替换当前键盘（在右侧预览中点击子菜单按钮可继续）。");
+      if (button.submenu) {
+        setSimPath((prev) => [...prev, button.id]);
+        handleSimAppend("bot", "📂 已进入子菜单键盘（右侧底部键盘同步切换，与部署后真实行为一致）。");
+      } else {
+        handleSimAppend("bot", "📂 该按钮还没有配置子菜单键盘。");
+      }
       return;
     }
     if (action.type === "back") {
-      handleSimAppend("bot", "🔙 返回上一级：真实端机器人发送上一级键盘替换当前键盘。");
+      setSimPath((prev) => prev.slice(0, -1));
+      handleSimAppend("bot", "🔙 已返回上一级键盘（与部署后真实行为一致）。");
       return;
     }
     if (action.type === "reply") {
@@ -319,10 +344,6 @@ export function CustomKeyboardDesigner({
           ? `⌨️ /${name}\n\n（真实机器人将真实执行 /${name} 指令：内置指令或指令管理中启用的自定义指令）`
           : "⚠️ 该按钮还没有绑定指令：请在按钮配置中选择要执行的指令",
       );
-      return;
-    }
-    if (action.type === "language") {
-      handleSimAppend("bot", "✅ 语言已切换 / Language switched：中文 ⇄ English\n（真实机器人点击后在 中文/English 之间切换并回复切换结果）");
       return;
     }
     if (action.type === "tgapi_func") {
@@ -467,7 +488,7 @@ export function CustomKeyboardDesigner({
                 nodeId="root"
                 onNodeNavigate={() => undefined}
                 systemNote="自定义键盘模式 · 点击键盘按钮模拟用户发送，机器人真实响应"
-                replyKeyboard={config}
+                replyKeyboard={{ ...config, root: { rows: activeSimRows } }}
                 onReplyButtonClick={handleSimReplyClick}
                 ref={(node) => {
                   simAppendRef.current =

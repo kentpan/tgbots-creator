@@ -9,7 +9,13 @@ import {
   TGAPI_PLATFORM_LABELS,
   type MenuButton,
 } from "@/services/menu-config";
-import { TGAPI_TEXTS_EN, TGAPI_TEXTS_ZH, type TgApiBotConfig } from "@/services/tgapi-config";
+import {
+  TGAPI_SYSTEM_TEXTS,
+  TGAPI_TEXTS_EN,
+  TGAPI_TEXTS_ZH,
+  type TgApiBotConfig,
+} from "@/services/tgapi-config";
+import { resolveTgApiLanguageValue } from "@/services/tgapi-language";
 
 /**
  * 设计器弹窗仿真屏状态机（v2.3 重构抽取：与真实端 handlers/tgapi.ts 状态一一对应）。
@@ -191,7 +197,23 @@ export function useDesignerSimChat({
         simRef.current?.appendMessage("dm", { from: "bot", text: renderMenuTemplate(successText, vars) });
         return;
       }
-      // v2.2.0 固定指令全量仿真（设置平台/帮助/客服支持/设置Title/设置Description）
+      // v2.2.0 固定指令全量仿真（语言切换/设置平台/帮助/客服支持/设置Title/设置Description）
+      if (func === "language") {
+        const target = resolveTgApiLanguageValue(action.tgapi_value);
+        if (!target) {
+          simRef.current?.appendMessage("dm", {
+            from: "bot",
+            text: "⚠️ 暂时无法切换语言，请稍后重试。",
+          });
+          return;
+        }
+        setSimLang(target);
+        simRef.current?.appendMessage("dm", {
+          from: "bot",
+          text: TGAPI_SYSTEM_TEXTS[target].languageHelp(target),
+        });
+        return;
+      }
       if (func === "platform") {
         if (action.tgapi_value && isValidTgApiPlatformValue(action.tgapi_value)) {
           simFlow.current.platform = action.tgapi_value;
@@ -260,17 +282,6 @@ export function useDesignerSimChat({
     },
     [cfg, simLang, simRef, slotText, startSimCreate],
   );
-
-  /** 语言切换按钮：仿真屏实时切换双语文案 */
-  const onLanguageToggle = useCallback((): boolean => {
-    const next = simLang === "zh" ? "en" : "zh";
-    setSimLang(next);
-    simRef.current?.appendMessage("dm", {
-      from: "bot",
-      text: `✅ 语言已切换 / Language switched：${next === "zh" ? "中文" : "English"}`,
-    });
-    return true;
-  }, [simLang, simRef]);
 
   /** 私聊输入（解锁验证码 / APP 名称 / 描述 / 手机号 / 登录码）——仿真状态机推进 */
   const onUserSend = useCallback(
@@ -360,7 +371,6 @@ export function useDesignerSimChat({
     resetSimChat,
     requestJoin,
     onTgApiFunc,
-    onLanguageToggle,
     onUserSend,
   };
 }

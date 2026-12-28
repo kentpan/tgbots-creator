@@ -12,6 +12,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
+import { GateUnlockSwitches } from "@/components/admin/gate-unlock-switches";
 import {
   TgSimulator,
   type TgSimulatorHandle,
@@ -86,6 +87,7 @@ interface FeatureDraft {
   gateMenuRequired: boolean;
   gateKeyboardRequired: boolean;
   gateCommandsRequired: boolean;
+  gateCommandsRelock: boolean;
   joinVerifyEnabled: boolean;
   gateEnabled: boolean;
   /** v3.0.6 群管家套件三面板开关（参数字段 uncontrolled 直接随表单提交） */
@@ -106,6 +108,7 @@ function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
       gateMenuRequired: false,
       gateKeyboardRequired: false,
       gateCommandsRequired: false,
+      gateCommandsRelock: false,
       joinVerifyEnabled: false,
       gateEnabled: false,
       checkinEnabled: false,
@@ -127,6 +130,7 @@ function readFeatureDraft(bot?: DesignerBotInfo): FeatureDraft {
     gateMenuRequired: feature.gateMenuRequired === true,
     gateKeyboardRequired: feature.gateKeyboardRequired === true,
     gateCommandsRequired: feature.gateCommandsRequired === true,
+    gateCommandsRelock: feature.gateCommandsRelock === true,
     joinVerifyEnabled: feature.joinVerify.enabled,
     gateEnabled: feature.gate.enabled,
     checkinEnabled: feature.checkin.enabled,
@@ -372,7 +376,11 @@ export function FeatureConfigDialog({
       simAppend("bot", "（该按钮未配置点击后的交互：机器人不会响应）");
       return;
     }
-    if (action.gateRequired === true) {
+    if (
+      action.gateRequired === true ||
+      action.tgapi_unlock === true ||
+      action.tgapi_relock === true
+    ) {
       simAppend("bot", "🔒 已开启「门禁解锁」：真实端未解锁用户点击先收到验证挑战，解锁后重新点击执行。");
     }
     if (action.type === "reply") {
@@ -497,6 +505,7 @@ export function FeatureConfigDialog({
           <input type="hidden" name="gate_menu_required" value={feature.gateMenuRequired ? "1" : "0"} />
           <input type="hidden" name="gate_keyboard_required" value={feature.gateKeyboardRequired ? "1" : "0"} />
           <input type="hidden" name="gate_commands_required" value={feature.gateCommandsRequired ? "1" : "0"} />
+          <input type="hidden" name="gate_commands_relock" value={feature.gateCommandsRelock ? "1" : "0"} />
           <input type="hidden" name="join_verify_enabled" value={feature.joinVerifyEnabled ? "1" : "0"} />
           <input type="hidden" name="command_private_reply" value={commandPrivateReply ? "1" : "0"} />
           <input type="hidden" name="command_lock_user" value={commandLockUser ? "1" : "0"} />
@@ -1089,17 +1098,15 @@ export function FeatureConfigDialog({
                   {/* 平铺：指令菜单配置 */}
                   {feature.commandsEnabled ? (
                     <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-muted/10 p-3">
-                      <div className="flex items-center justify-between">
                         <p className="text-sm font-semibold">📋 指令菜单配置（指令注册唯一来源，部署后同步 Telegram）</p>
-                        <div className="flex items-center gap-2 rounded-md border bg-background px-3 py-1.5">
-                          <span className="text-xs font-medium">🔒 门禁解锁（使用指令前先验证）</span>
-                          <Switch
-                            checked={feature.gateCommandsRequired}
-                            onCheckedChange={(checked) => patch({ gateCommandsRequired: checked })}
-                            aria-label="指令菜单门禁解锁"
-                          />
-                        </div>
-                      </div>
+                      <GateUnlockSwitches
+                        unlock={feature.gateCommandsRequired}
+                        relock={feature.gateCommandsRelock}
+                        onChange={({ unlock, relock }) =>
+                          patch({ gateCommandsRequired: unlock, gateCommandsRelock: relock })
+                        }
+                        ariaPrefix="指令菜单："
+                      />
                       <CommandMenuConfigFields
                         privacyMode={privacyMode}
                         onPrivacyModeChange={setPrivacyMode}

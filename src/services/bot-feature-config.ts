@@ -82,8 +82,10 @@ export interface BotFeatureConfig {
   gateMenuRequired: boolean;
   /** v2.3 自定义键盘面板门禁解锁开关 */
   gateKeyboardRequired: boolean;
-  /** v2.3 指令菜单面板门禁解锁开关 */
+  /** v2.3 指令菜单面板门禁解锁开关（首次对话解锁门禁） */
   gateCommandsRequired: boolean;
+  /** 指令菜单面板「申请成功后需再次解锁」开关（与 gateCommandsRequired 互斥） */
+  gateCommandsRelock: boolean;
   /** 指令菜单面板（config.commandIds 是否生效） */
   commands: { enabled: boolean; commandIds: number[] };
   /** 自定义键盘面板（config.customKeyboard 是否生效） */
@@ -239,7 +241,9 @@ export function parseBotFeatureConfig(configRaw: string, hasMenuConfig: boolean)
     menu: { enabled: parseBoolean(root.menuEnabled) ?? hasMenuConfig },
     gateMenuRequired: root.gateMenuRequired === true,
     gateKeyboardRequired: root.gateKeyboardRequired === true,
-    gateCommandsRequired: root.gateCommandsRequired === true,
+    gateCommandsRequired:
+      root.gateCommandsRequired === true && root.gateCommandsRelock !== true,
+    gateCommandsRelock: root.gateCommandsRelock === true,
     commands: {
       enabled: parseBoolean(root.commandsEnabled) ?? commandIds.length > 0,
       commandIds,

@@ -1,9 +1,9 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ChevronRight, Plus, Trash2 } from "lucide-react";
-import { Switch } from "@/components/ui/switch";
+import { ArrowDown, ArrowUp, CornerDownRight, Plus, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
+import { GateUnlockSwitches } from "@/components/admin/gate-unlock-switches";
 import {
   ContentEditor,
   uid,
@@ -22,7 +22,7 @@ import {
   type CustomKeyboardButtonStyle,
   type CustomKeyboardConfig,
 } from "@/services/custom-keyboard";
-import { ACTION_OPTIONS } from "@/components/admin/menu-designer-editor";
+import { ACTION_OPTIONS, TGAPI_INTERACTION_OPTIONS } from "@/components/admin/menu-designer-editor";
 import { TgApiUnlockMethodBinding } from "@/components/admin/tgapi-unlock-api-config";
 import { InteractionModeSwitches } from "@/components/admin/interaction-mode-switches";
 import type { VerificationMethodOption } from "@/components/admin/menu-designer-editor";
@@ -118,8 +118,7 @@ export function findKeyboardButton(
 }
 
 export function KeyboardRowList({ state }: { state: KeyboardDesignerState }) {
-  const { config, selected, actions } = state;
-  const stats = countCustomKeyboardStats(config);
+  const stats = countCustomKeyboardStats(state.config);
   return (
     <div className="space-y-3 rounded-xl border bg-card p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -132,20 +131,40 @@ export function KeyboardRowList({ state }: { state: KeyboardDesignerState }) {
         </p>
         <button
           type="button"
-          onClick={actions.addRow}
-          disabled={config.root.rows.length >= CUSTOM_KEYBOARD_MAX_ROWS}
+          onClick={state.actions.addRow}
+          disabled={state.config.root.rows.length >= CUSTOM_KEYBOARD_MAX_ROWS}
           className="inline-flex h-8 items-center rounded-md border px-3 text-sm hover:bg-accent disabled:opacity-50"
         >
           + 添加一行
         </button>
       </div>
 
-      {config.root.rows.length === 0 ? (
+      {state.config.root.rows.length === 0 ? (
         <p className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
           还没有按钮行，点击「添加一行」开始搭建键盘
         </p>
       ) : null}
 
+      <KeyboardRows state={state} />
+
+      <p className="text-xs text-muted-foreground">
+        共 {stats.buttons}/{CUSTOM_KEYBOARD_MAX_BUTTONS_TOTAL} 个按钮 · {stats.rows} 行
+      </p>
+
+      {state.selected ? <SelectedKeyboardButtonPanel key={state.selected} state={state} /> : null}
+    </div>
+  );
+}
+
+/** 键盘行集合渲染（root 与子菜单层级共用，与消息内嵌按钮 NodeEditor 行结构同款） */
+function KeyboardRows({ state }: { state: KeyboardDesignerState }) {
+  const { config, selected, actions, isTgApi } = state;
+  const updateSelected = (mutator: (draft: CustomKeyboardButton) => void): void => {
+    if (!selected) return;
+    actions.updateButton(selected, mutator);
+  };
+  return (
+    <div className="space-y-3">
       {config.root.rows.map((row, rowIndex) => (
         <div key={row.id || rowIndex} className="rounded-lg border p-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -168,7 +187,9 @@ export function KeyboardRowList({ state }: { state: KeyboardDesignerState }) {
                       }`}
                     />
                   ) : null}
-                  {button.kind !== "text" ? (
+                  {button.submenu ? (
+                    <CornerDownRight className="h-3.5 w-3.5 text-primary" />
+                  ) : button.kind !== "text" ? (
                     <span className="text-xs text-muted-foreground">
                       {button.kind === "request_contact" ? "📱" : button.kind === "request_location" ? "📍" : "🌐"}
                     </span>
@@ -218,14 +239,34 @@ export function KeyboardRowList({ state }: { state: KeyboardDesignerState }) {
               />
             </div>
           </div>
+
+          {row.buttons
+            .filter((button) => button.submenu && selected === button.id)
+            .map((button) => (
+              <div key={`sub-${button.id}`} className="ml-6 mt-3 border-l-2 border-primary/30 pl-4">
+                <SubmenuKeyboardEditor
+                  buttonText={button.text}
+                  rows={button.submenu!.rows}
+                  depth={(state.depth ?? 1) + 1}
+                  isTgApi={isTgApi}
+                  builtinCommands={state.builtinCommands}
+                  customCommands={state.customCommands}
+                  verificationMethods={state.verificationMethods ?? []}
+                  onChangeRows={(rows) =>
+                    updateSelected((draft) => {
+                      if (draft.submenu) draft.submenu.rows = rows;
+                    })
+                  }
+                  onDelete={() =>
+                    updateSelected((draft) => {
+                      delete draft.submenu;
+                    })
+                  }
+                />
+              </div>
+            ))}
         </div>
       ))}
-
-      <p className="text-xs text-muted-foreground">
-        共 {stats.buttons}/{CUSTOM_KEYBOARD_MAX_BUTTONS_TOTAL} 个按钮 · {stats.rows} 行
-      </p>
-
-      {selected ? <SelectedKeyboardButtonPanel key={selected} state={state} /> : null}
     </div>
   );
 }
@@ -362,26 +403,11 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
             className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
           >
             {isTgApi ? (
-              <>
-                {/* v2.3：TGAPI 固定指令前置 + 通用交互全量（与消息内嵌按钮/机器人管理页
-                    同一动作模型；通用动作在 TGAPI 对话流程运行时真实承载） */}
-                {TGAPI_MENU_FUNCS.map((item) => (
-                  <option key={item.func} value={`tgapi_func:${item.func}`}>
-                    {item.label}
-                  </option>
-                ))}
-                {ACTION_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.value === "submenu"
-                      ? "进入子菜单（机器人发送子菜单键盘替换当前键盘）"
-                      : option.value === "back"
-                        ? "返回上一级菜单（机器人发送上一级键盘）"
-                        : option.label}
-                  </option>
-                ))}
-                <option value="language">语言切换（中文/English，点击即切换）</option>
-                <option value="none">（无 —— 仅发送按钮文本，机器人不响应）</option>
-              </>
+              TGAPI_INTERACTION_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))
             ) : (
               <>
                 {/* v2.3：与消息内嵌按钮交互系统完全一致（ACTION_OPTIONS 单一来源） */}
@@ -401,7 +427,6 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
         </div>
       ) : null}
 
-      {/* TGAPI 固定指令：解锁门禁开关（v2.2.0 保留项） */}
       {isTgApi && funcDef ? (
         <>
           <p className="text-xs leading-relaxed text-muted-foreground">{funcDef.hint}</p>
@@ -428,80 +453,45 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
               </select>
             </div>
           ) : null}
-          <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
-            <div className="min-w-0 pr-3">
-              <p className="text-sm font-medium">🔒 首次对话解锁门禁</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                开启：未解锁用户点击该按钮时先进入验证码验证流程，通过后自动执行本按钮功能
-                （解锁一次永久有效，任意按钮通过验证后所有按钮不再需要验证）。
-                「指令 /createapi : 创建API」类按钮建议开启。
+          {funcDef.func === "language" ? (
+            <div className="space-y-1 rounded-md border bg-background px-3 py-2">
+              <label className="block font-medium">绑定的语言值（tgapi_value）</label>
+              <input
+                value={action?.tgapi_value ?? ""}
+                onChange={(event) =>
+                  update((draft) => {
+                    if (!draft.action) draft.action = defaultKeyboardAction();
+                    const value = event.target.value.slice(0, 32);
+                    if (value) draft.action.tgapi_value = value;
+                    else delete draft.action.tgapi_value;
+                  })
+                }
+                placeholder="中文 / Chinese / English / 英文"
+                className="flex h-10 w-full rounded-md border border-input bg-background px-3"
+              />
+              <p className="leading-relaxed text-muted-foreground">
+                点击后按该值切换语言：中文或 Chinese 切换为中文，English 或英文切换为 English（不区分大小写）。
               </p>
             </div>
-            <Switch
-              checked={action?.tgapi_unlock === true}
-              onCheckedChange={(checked) =>
-                update((draft) => {
-                  if (!draft.action) draft.action = defaultKeyboardAction();
-                  if (checked) {
-                    // 与「申请成功后需再次解锁」互斥：开启本项时关闭对方
-                    draft.action.tgapi_unlock = true;
-                    delete draft.action.tgapi_relock;
-                  } else delete draft.action.tgapi_unlock;
-                })
-              }
-              aria-label="首次对话解锁门禁"
-            />
-          </div>
-          <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
-            <div className="min-w-0 pr-3">
-              <p className="text-sm font-medium">🔁 申请成功后需再次解锁</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                开启：本按钮申请成功后删除该用户的解锁记录，下次申请必须重新过门禁
-                （每次解锁只允许成功申请一次）。与「首次对话解锁门禁」互斥，不能同时开启；
-                两个开关可以同时关闭（点击不验证，成功后也不重新锁定）。
-              </p>
-            </div>
-            <Switch
-              checked={action?.tgapi_relock === true}
-              onCheckedChange={(checked) =>
-                update((draft) => {
-                  if (!draft.action) draft.action = defaultKeyboardAction();
-                  if (checked) {
-                    // 与「首次对话解锁门禁」互斥：开启本项时关闭对方
-                    draft.action.tgapi_relock = true;
-                    delete draft.action.tgapi_unlock;
-                  } else delete draft.action.tgapi_relock;
-                })
-              }
-              aria-label="申请成功后需再次解锁"
-            />
-          </div>
+          ) : null}
         </>
       ) : null}
 
-      {/* v2.3 门禁解锁（非 TGAPI 全交互类型通用，每按钮可选；与内嵌按钮同字段同语义） */}
-      {!isTgApi && action ? (
-        <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
-          <div className="min-w-0 pr-3">
-            <p className="text-sm font-medium">🔒 门禁解锁（点击先验证）</p>
-            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-              开启：未解锁用户点击该按钮时先完成门禁验证，通过后重新点击即执行本按钮功能
-              （解锁一次永久有效，对该机器人的所有门禁入口通用）。验证方式在
-              「功能配置 → 门禁解锁」面板配置；不开启 = 点击直接执行。
-            </p>
-          </div>
-          <Switch
-            checked={action.gateRequired === true}
-            onCheckedChange={(checked) =>
-              update((draft) => {
-                if (!draft.action) draft.action = { type: "reply" };
-                if (checked) draft.action.gateRequired = true;
-                else delete draft.action.gateRequired;
-              })
-            }
-            aria-label="门禁解锁"
-          />
-        </div>
+      {button.kind === "text" ? (
+        <GateUnlockSwitches
+          unlock={action?.tgapi_unlock === true}
+          relock={action?.tgapi_relock === true}
+          onChange={({ unlock, relock }) =>
+            update((draft) => {
+              if (!draft.action) draft.action = defaultKeyboardAction();
+              delete draft.action.gateRequired;
+              if (unlock) draft.action.tgapi_unlock = true;
+              else delete draft.action.tgapi_unlock;
+              if (relock) draft.action.tgapi_relock = true;
+              else delete draft.action.tgapi_relock;
+            })
+          }
+        />
       ) : null}
 
       {/* 通用机器人：回复内容配置（复用消息内嵌按钮的 ContentEditor） */}
@@ -665,27 +655,27 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
         </div>
       ) : null}
 
-      {/* 进入子菜单：嵌套子菜单键盘编辑器（递归；达深度上限不可再建） */}
+      {/* 进入子菜单：子菜单键盘编辑块显示在按钮所在行下方（与消息内嵌按钮同交互） */}
       {action?.type === "submenu" ? (
         button.submenu ? (
-          <SubmenuKeyboardEditor
-            rows={button.submenu.rows}
-            depth={(state.depth ?? 1) + 1}
-            isTgApi={isTgApi}
-            builtinCommands={state.builtinCommands}
-            customCommands={state.customCommands}
-            verificationMethods={state.verificationMethods ?? []}
-            onChangeRows={(rows) =>
-              update((draft) => {
-                if (draft.submenu) draft.submenu.rows = rows;
-              })
-            }
-            onDelete={() =>
-              update((draft) => {
-                delete draft.submenu;
-              })
-            }
-          />
+          <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card p-3">
+            <span className="text-sm">
+              已创建子菜单键盘（当前共 {countCustomKeyboardStats({ options: emptyKeyboardOptions(), root: { rows: button.submenu.rows } }).buttons} 个按钮，含嵌套）
+            </span>
+            <span className="text-sm text-muted-foreground">编辑区显示在上方该按钮所在行的下方</span>
+            <ConfirmDialog
+              trigger="删除子菜单"
+              triggerClassName="inline-flex h-8 items-center gap-1 rounded-md border border-red-200 px-3 text-sm text-red-600 hover:bg-red-50"
+              title={`删除按钮「${button.text}」的子菜单键盘？`}
+              description="该子菜单及其全部下级按钮将一并删除，删除后不可恢复。"
+              confirmLabel="确认删除"
+              onConfirm={() =>
+                update((draft) => {
+                  delete draft.submenu;
+                })
+              }
+            />
+          </div>
         ) : (
           <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed p-3">
             <span className="text-sm text-muted-foreground">该按钮还没有子菜单键盘。</span>
@@ -838,9 +828,6 @@ export function buildKeyboardActionForType(
   if (type === "command") {
     return { action: { type: "command", target: "" } };
   }
-  if (type === "language") {
-    return { action: { type: "language" } };
-  }
   if (type === "url") {
     return { action: { type: "url", text: "打开链接", url: "https://" } };
   }
@@ -871,6 +858,7 @@ export function buildKeyboardActionForType(
  * ReplyKeyboard 语义：进入子菜单 = 机器人发送该子菜单键盘（整键盘替换）。
  */
 function SubmenuKeyboardEditor({
+  buttonText,
   rows,
   depth,
   isTgApi,
@@ -880,6 +868,8 @@ function SubmenuKeyboardEditor({
   onChangeRows,
   onDelete,
 }: {
+  /** 父按钮文本（层级块标题「子菜单 · 来自按钮「X」」用，与消息内嵌按钮 NodeEditor 同款） */
+  buttonText: string;
   rows: CustomKeyboardRow[];
   depth: number;
   isTgApi: boolean;
@@ -973,24 +963,48 @@ function SubmenuKeyboardEditor({
       },
     },
   };
+  const actions = state.actions;
 
   return (
-    <div className="space-y-2 rounded-lg border border-dashed border-primary/40 p-3">
-      <div className="flex items-center justify-between">
-        <p className="flex items-center gap-1 text-sm font-medium">
-          <ChevronRight className="h-4 w-4 text-primary" />
-          子菜单键盘（第 {depth} 层，部署后点击该按钮由机器人发送本键盘替换当前键盘）
+    <div className="space-y-3 rounded-xl border bg-card p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="flex items-center gap-1.5 text-sm font-semibold">
+          子菜单 · 来自按钮「{buttonText}」
+          <span className="text-sm font-normal text-muted-foreground">（第 {depth} 层）</span>
         </p>
-        <ConfirmDialog
-          trigger="删除子菜单"
-          triggerClassName="inline-flex h-8 items-center rounded-md border border-red-200 px-3 text-sm text-red-600 hover:bg-red-50"
-          title="删除该子菜单键盘？"
-          description="子菜单内的全部按钮（含下级子菜单）将一并删除，删除后不可恢复。"
-          confirmLabel="确认删除"
-          onConfirm={onDelete}
-        />
+        <div className="flex items-center gap-2">
+          <ConfirmDialog
+            trigger={
+              <>
+                <Trash2 className="h-4 w-4" /> 删除该子菜单
+              </>
+            }
+            triggerClassName="inline-flex h-8 items-center gap-1 rounded-md border border-red-200 px-3 text-sm text-red-600 hover:bg-red-50"
+            title="删除该子菜单？"
+            description="该子菜单及其全部下级按钮将一并删除，删除后不可恢复。"
+            confirmLabel="确认删除"
+            onConfirm={onDelete}
+          />
+          <button
+            type="button"
+            onClick={actions.addRow}
+            disabled={config.root.rows.length >= CUSTOM_KEYBOARD_MAX_ROWS}
+            className="inline-flex h-8 items-center rounded-md border px-3 text-sm hover:bg-accent disabled:opacity-50"
+          >
+            + 添加一行
+          </button>
+        </div>
       </div>
-      <KeyboardRowList state={state} />
+
+      {config.root.rows.length === 0 ? (
+        <p className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+          还没有按钮行，点击「添加一行」开始搭建子菜单
+        </p>
+      ) : null}
+
+      <KeyboardRows state={state} />
+
+      {selected ? <SelectedKeyboardButtonPanel key={selected} state={state} /> : null}
     </div>
   );
 }

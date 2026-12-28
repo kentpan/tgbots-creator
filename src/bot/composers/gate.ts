@@ -93,7 +93,7 @@ export async function ensureGateUnlocked(
   if (!resolved) {
     // 门禁开启但绑定方式不可用：绝不放行（门禁语义 = 不通过不执行），显式报错
     console.error(`[gate] bot #${botIdSafe} gate enabled but no usable method — refusing entry`);
-    await ctx.reply("⚠️ 门禁验证方式不可用，请联系管理员在「验证方式」页检查配置。");
+    await ctx.reply("⚠️ 门禁验证暂不可用，请稍后重试。");
     return false;
   }
 
@@ -149,13 +149,13 @@ async function handleGateAnswer(
 
   const method = await getVerificationMethod(BigInt(challenge.methodId));
   if (!method || !method.enabled) {
-    await ctx.reply("⚠️ 验证方式不可用，请联系管理员。");
+    await ctx.reply("⚠️ 验证暂不可用，请稍后重试。");
     return;
   }
   const apiConfig = parseCodeApiConfig(method.config);
   if (!apiConfig) {
     console.error(`[gate] bot #${botId} method ${method.id} invalid config at answer time`);
-    await ctx.reply("⚠️ 验证配置异常，请联系管理员。");
+    await ctx.reply("⚠️ 验证暂不可用，请稍后重试。");
     return;
   }
   // v4.0.6 风控硬控：封禁中的用户不接受验证码输入（与 TGAPI 门禁同一风控台账）

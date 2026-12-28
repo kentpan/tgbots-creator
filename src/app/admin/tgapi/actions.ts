@@ -218,6 +218,7 @@ export async function saveTgApiBotAction(formData: FormData): Promise<void> {
     gate_menu_required: "gateMenuRequired",
     gate_keyboard_required: "gateKeyboardRequired",
     gate_commands_required: "gateCommandsRequired",
+    gate_commands_relock: "gateCommandsRelock",
   };
   const readFeatureFlag = (key: string): void => {
     const raw = formData.get(key);
@@ -229,6 +230,7 @@ export async function saveTgApiBotAction(formData: FormData): Promise<void> {
   readFeatureFlag("gate_menu_required");
   readFeatureFlag("gate_keyboard_required");
   readFeatureFlag("gate_commands_required");
+  readFeatureFlag("gate_commands_relock");
 
   const configJson = JSON.stringify(profile);
 

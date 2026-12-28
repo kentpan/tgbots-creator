@@ -1068,6 +1068,12 @@ export const BUILTIN_COMMANDS: { name: string; description: string; intro: strin
       "群管家违规词防护管理指令。列出本群全部违规词（含正则标记与全局规则标记），删除用法见文末提示。",
     sort: 33,
   },
+  {
+    name: "empty",
+    description: "无指令菜单",
+    intro: "官方指令，选择后无任何指令菜单列表，包括 /start 启动机器人。",
+    sort: 34,
+  },
 ];
 
 async function seedBuiltinCommands(): Promise<void> {
