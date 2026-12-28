@@ -342,6 +342,8 @@ export interface TgSimulatorHandle {
   ) => void;
   /** 清空指定消息流（/start 重发等"重新开始"仿真语义） */
   clearStream: (target: "group" | "dm") => void;
+  /** 删除指定消息（对应真实端 deleteMessage：按钮「清除上一条消息」开关） */
+  removeMessage: (target: "group" | "dm", id: number) => void;
 }
 
 export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(function TgSimulator({
@@ -423,6 +425,10 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
       clearStream: (target) => {
         if (target === "dm") setDmMessages([]);
         else setMessages([]);
+      },
+      removeMessage: (target, id) => {
+        const setter = target === "dm" ? setDmMessages : setMessages;
+        setter((prev) => prev.filter((item) => item.id !== id));
       },
     }),
     [botName],
@@ -527,6 +533,35 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
     setTimeout(() => setPressed(null), 250);
 
     const action = button.action;
+    if (action.clearPreviousMessage === true) {
+      appendMessage({
+        from: "system",
+        sender: "system",
+        content: {
+          type: "text",
+          text: "🧹 真实端将先删除上一条机器人消息（deleteMessage）再执行本按钮动作",
+          mediaUrl: "",
+          items: [],
+        },
+      });
+    }
+    if (
+      action.backAfterAction !== false &&
+      nodeId !== "root" &&
+      action.type !== "submenu" &&
+      action.type !== "back"
+    ) {
+      appendMessage({
+        from: "system",
+        sender: "system",
+        content: {
+          type: "text",
+          text: "↩ 真实端动作完成后原消息内嵌按钮将直接切回上一级菜单（不发送新消息）",
+          mediaUrl: "",
+          items: [],
+        },
+      });
+    }
     if (action.type === "submenu") {
       if (button.submenu) {
         history.current.push(nodeId);

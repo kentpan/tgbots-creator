@@ -2,6 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, CornerDownRight, Plus, Trash2 } from "lucide-react";
+import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import { GateUnlockSwitches } from "@/components/admin/gate-unlock-switches";
 import {
@@ -389,6 +390,53 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
           </div>
         ) : null}
       </div>
+
+      {button.kind === "text" ? (
+        <div className="grid gap-3 md:grid-cols-2">
+          {(state.depth ?? 1) > 1 ? (
+            <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
+              <div className="min-w-0 pr-3">
+                <p className="font-medium">↩ 点击后返回上一级</p>
+                <p className="leading-relaxed text-muted-foreground">
+                  动作执行完成后自动返回上一级键盘（缺省开启，经动作响应消息携带父键盘）；
+                  关闭 = 执行后停留当前子菜单。
+                </p>
+              </div>
+              <Switch
+                checked={action?.backAfterAction !== false}
+                onCheckedChange={(checked) =>
+                  update((draft) => {
+                    if (!draft.action) draft.action = defaultKeyboardAction();
+                    if (checked) delete draft.action.backAfterAction;
+                    else draft.action.backAfterAction = false;
+                  })
+                }
+                aria-label="点击后返回上一级"
+              />
+            </div>
+          ) : null}
+          <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
+            <div className="min-w-0 pr-3">
+              <p className="font-medium">🧹 清除上一条消息</p>
+              <p className="leading-relaxed text-muted-foreground">
+                动作执行前删除上一条机器人消息（deleteMessage），聊天流只保留最新消息，
+                避免键盘切换占位消息堆积；消息超过 48 小时无法删除时保留原消息并记录日志。
+              </p>
+            </div>
+            <Switch
+              checked={action?.clearPreviousMessage === true}
+              onCheckedChange={(checked) =>
+                update((draft) => {
+                  if (!draft.action) draft.action = defaultKeyboardAction();
+                  if (checked) draft.action.clearPreviousMessage = true;
+                  else delete draft.action.clearPreviousMessage;
+                })
+              }
+              aria-label="清除上一条消息"
+            />
+          </div>
+        </div>
+      ) : null}
 
       {button.kind === "text" ? (
         <div className="space-y-1">

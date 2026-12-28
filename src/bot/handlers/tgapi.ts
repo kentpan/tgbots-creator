@@ -568,7 +568,8 @@ export async function registerTgApiHandlers(
     if (await guideTgApiFuncToPrivate(ctx as BotContext, lang)) return;
     const responseRaw = responseText(response, lang);
     if (responseRaw) {
-      await ctx.reply(renderMenuTemplate(responseRaw, varsFromContext(ctx)));
+      const sent = await ctx.reply(renderMenuTemplate(responseRaw, varsFromContext(ctx)));
+      (ctx as BotContext).session.lastBotMessageId = sent.message_id;
     }
     if (func === "start") {
       await sendTgApiStartMessage(ctx as BotContext, lang);
@@ -590,7 +591,7 @@ export async function registerTgApiHandlers(
         (ctx as BotContext).session.tgapiPlatform = value;
         const label = TGAPI_PLATFORM_LABELS[value] ?? value;
         const successRaw = responseText(success, lang);
-        await ctx.reply(
+        const sent = await ctx.reply(
           renderMenuTemplate(
             successRaw || resolveTgApiTexts(cfg, lang).platformSet,
             {
@@ -599,37 +600,42 @@ export async function registerTgApiHandlers(
             },
           ),
         );
+        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
         return;
       }
-      await ctx.reply(
+      const askMsg = await ctx.reply(
         lang === "zh"
           ? "📱 请展开「设置平台」子菜单选择平台（每行 2 个共 8 个平台按钮）；选中平台用于创建 APP 时提交。"
           : "📱 Please open the 📱 Set Platform submenu to pick a platform (8 options, 2 per row).",
       );
+      (ctx as BotContext).session.lastBotMessageId = askMsg.message_id;
       return;
     }
     if (func === "help") {
-      await ctx.reply(
+      const sent = await ctx.reply(
         renderMenuTemplate(
           responseRaw || resolveTgApiTexts(cfg, lang).helpText,
           varsFromContext(ctx),
         ),
       );
+      (ctx as BotContext).session.lastBotMessageId = sent.message_id;
       return;
     }
     if (func === "support") {
-      await ctx.reply(
+      const sent = await ctx.reply(
         renderMenuTemplate(
           responseRaw || resolveTgApiTexts(cfg, lang).supportText,
           varsFromContext(ctx),
         ),
       );
+      (ctx as BotContext).session.lastBotMessageId = sent.message_id;
       return;
     }
     if (func === "settitle") {
       if (!responseRaw) {
         const texts = resolveTgApiTexts(cfg, lang);
-        await ctx.reply(renderTgApiTextTemplate(texts.askAppTitle, cfg.appTitle), { parse_mode: "HTML" });
+        const sent = await ctx.reply(renderTgApiTextTemplate(texts.askAppTitle, cfg.appTitle), { parse_mode: "HTML" });
+        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
       }
       (ctx as BotContext).session.tgapi = { state: "prefTitle" };
       (ctx as BotContext).session.tgapiPendingSlot = { success, fail };
@@ -638,9 +644,10 @@ export async function registerTgApiHandlers(
     if (func === "setdescription") {
       if (!responseRaw) {
         const texts = resolveTgApiTexts(cfg, lang);
-        await ctx.reply(renderTgApiTextTemplate(texts.askAppDescription, cfg.appDescription), {
+        const sent = await ctx.reply(renderTgApiTextTemplate(texts.askAppDescription, cfg.appDescription), {
           parse_mode: "HTML",
         });
+        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
       }
       (ctx as BotContext).session.tgapi = { state: "prefDesc" };
       (ctx as BotContext).session.tgapiPendingSlot = { success, fail };
@@ -650,13 +657,15 @@ export async function registerTgApiHandlers(
       const target = resolveTgApiLanguageValue(value);
       if (target) {
         (ctx as BotContext).session.tgapiLang = target;
-        await ctx.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
+        const sent = await ctx.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
+        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
         console.log(
           `TGAPI bot #${botId} language switched: user ${from.id} -> ${target} (value=${value})`,
         );
         return;
       }
-      await ctx.reply("⚠️ 暂时无法切换语言，请稍后重试。");
+      const warn = await ctx.reply("⚠️ 暂时无法切换语言，请稍后重试。");
+      (ctx as BotContext).session.lastBotMessageId = warn.message_id;
       return;
     }
     await ctx.reply(`⚠️ 未知的 TGAPI 功能：${func}`);

@@ -754,6 +754,8 @@ export interface BotSessionData {
   tgapiPlatform?: string;
   tgapiPrefTitle?: string;
   tgapiPrefDesc?: string;
+  /** 机器人最后一条消息 id（按钮「清除上一条消息」开关的删除目标；内嵌/键盘对话共用） */
+  lastBotMessageId?: number;
   /**
    * v2.2.0 内嵌模式设置Title/设置Description 按钮的槽位模板（按钮 action 透传，
    * 保存成功后按 success 槽位渲染 {{title}}/{{description}}）。

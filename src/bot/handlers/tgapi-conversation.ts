@@ -70,6 +70,7 @@ import {
 import { ensureGateUnlocked } from "@/bot/composers/gate";
 import { startMenuVerifyFlow } from "@/bot/handlers/menu-verify";
 import { findKeyboardButtonByText, findKeyboardParentRowsByText } from "@/services/custom-keyboard";
+import type { Keyboard as KeyboardMarkup } from "grammy";
 import type { BotFeatureConfig } from "@/services/bot-feature-config";
 import type { MenuCommandRegistry } from "@/services/bot-menu";
 
@@ -426,10 +427,11 @@ async function tgapiMainFlow(
 
   /** 发送主键盘消息（start 文案 + 常驻主键盘） */
   const sendMenu = async (target: FlowCtx): Promise<void> => {
-    await target.reply(texts().start, {
+    const sent = await target.reply(texts().start, {
       parse_mode: "HTML",
       reply_markup: mainMarkup,
     });
+    await trackBotMessage(sent.message_id);
   };
 
   /**
@@ -442,6 +444,7 @@ async function tgapiMainFlow(
     text: string,
     button: CustomKeyboardButton | null,
     action: MenuButtonAction,
+    backMarkup?: KeyboardMarkup,
   ): Promise<void> => {
     const label = button?.text ?? text;
     const chatId = evt.chat?.id;
@@ -453,14 +456,19 @@ async function tgapiMainFlow(
           await runner(evt as unknown as BotContext);
           return;
         }
-        await evt.reply(
+        const warn = await evt.reply(
           `⚠️ 指令 /${target || "（未指定）"} 暂不可用，请稍后重试。`,
         );
+        await trackBotMessage(warn.message_id);
         return;
       }
       case "reply": {
         const raw = action.content?.text || action.text || "";
-        await evt.reply(renderMenuTemplate(raw, varsFromContext(evt)) || "（未配置回复内容）");
+        const sent = await evt.reply(
+          renderMenuTemplate(raw, varsFromContext(evt)) || "（未配置回复内容）",
+          { ...(backMarkup ? { reply_markup: backMarkup } : {}) },
+        );
+        await trackBotMessage(sent.message_id);
         return;
       }
       case "url": {
@@ -471,7 +479,7 @@ async function tgapiMainFlow(
         }
         await evt.api.sendMessage(chatId, action.text || label, {
           reply_markup: { inline_keyboard: [[{ text: label, url }]] },
-        });
+        }).then((sent) => trackBotMessage(sent.message_id));
         return;
       }
       case "web_app": {
@@ -483,9 +491,10 @@ async function tgapiMainFlow(
         if (evt.chat?.type === "private") {
           await evt.api.sendMessage(chatId, action.text || label, {
             reply_markup: { inline_keyboard: [[{ text: label, web_app: { url } }]] },
-          });
+          }).then((sent) => trackBotMessage(sent.message_id));
         } else {
-          await evt.api.sendMessage(chatId, `${action.text || label}\n${url}`);
+          await evt.api.sendMessage(chatId, `${action.text || label}\n${url}`)
+            .then((sent) => trackBotMessage(sent.message_id));
         }
         return;
       }
@@ -503,7 +512,7 @@ async function tgapiMainFlow(
             : { text: label, switch_inline_query_current_chat: query };
         await evt.api.sendMessage(chatId, action.text || label, {
           reply_markup: { inline_keyboard: [[inlineButton]] },
-        });
+        }).then((sent) => trackBotMessage(sent.message_id));
         return;
       }
       case "submenu": {
@@ -514,7 +523,7 @@ async function tgapiMainFlow(
         };
         await evt.api.sendMessage(chatId, action.text || label, {
           reply_markup: renderCustomKeyboardMarkup(submenuConfig),
-        });
+        }).then((sent) => trackBotMessage(sent.message_id));
         return;
       }
       case "back": {
@@ -526,12 +535,45 @@ async function tgapiMainFlow(
         };
         await evt.api.sendMessage(chatId, action.text || label, {
           reply_markup: renderCustomKeyboardMarkup(parentConfig),
-        });
+        }).then((sent) => trackBotMessage(sent.message_id));
         return;
       }
       default:
         return;
     }
+  };
+
+  /** 记录机器人最后一条消息 id（按钮「清除上一条消息」开关的删除目标） */
+  const trackBotMessage = async (messageId: number | undefined): Promise<void> => {
+    if (!messageId) return;
+    await conversation.external((outside) => {
+      outside.session.lastBotMessageId = messageId;
+    });
+  };
+
+  /** 清除上一条机器人消息（按钮 clearPreviousMessage 开启时；删除失败记录日志不阻断） */
+  const clearPreviousBotMessage = async (target: FlowCtx): Promise<void> => {
+    const lastId = await conversation.external((outside) => outside.session.lastBotMessageId);
+    if (!lastId || !target.chat?.id) return;
+    const deleted = await target.api
+      .deleteMessage(target.chat.id, lastId)
+      .then(() => true)
+      .catch((error: unknown) => {
+        console.warn(`[tgapi] clearPreviousMessage deleteMessage ${lastId} failed:`, error);
+        return false;
+      });
+    if (deleted) {
+      await conversation.external((outside) => {
+        outside.session.lastBotMessageId = undefined;
+      });
+    }
+  };
+
+  /** 子菜单按钮动作的父键盘 markup（按钮位于根层时 undefined；backAfterAction 经响应消息携带） */
+  const parentMarkupFor = (text: string): KeyboardMarkup | undefined => {
+    const found = findKeyboardButtonByText(keyboard, text);
+    if (!found || found.parentRows === keyboard.root.rows) return undefined;
+    return renderCustomKeyboardMarkup({ options: keyboard.options, root: { rows: found.parentRows } });
   };
 
   /** 按按钮 action 里的槽位渲染模板消息（{{变量}} 按真实上下文解析；模板与回落都为空时不发送） */
@@ -540,10 +582,14 @@ async function tgapiMainFlow(
     template: MenuTgApiResponse | undefined,
     fallback: string,
     extraVars: Record<string, unknown> = {},
+    markup?: KeyboardMarkup,
   ): Promise<void> => {
     const raw = slotText(template, lang) || fallback;
     if (!raw.trim()) return;
-    await target.reply(renderMenuTemplate(raw, { ...varsFromContext(target), ...extraVars }));
+    const sent = await target.reply(renderMenuTemplate(raw, { ...varsFromContext(target), ...extraVars }), {
+      ...(markup ? { reply_markup: markup } : {}),
+    });
+    await trackBotMessage(sent.message_id);
   };
 
   // ---------------------------------------------------------------------------
@@ -1094,7 +1140,14 @@ async function tgapiMainFlow(
           const unlocked = await ensureGateUnlocked(botId, gateFeature, evt as unknown as BotContext);
           if (!unlocked) continue outer;
         }
-        await dispatchGenericKeyboardAction(evt, text, genericButton, genericAction);
+        // 按钮「清除上一条消息」：动作执行前删除上一条机器人消息
+        if (genericAction.clearPreviousMessage === true) {
+          await clearPreviousBotMessage(evt);
+        }
+        // 按钮「点击后返回上一级」（缺省开启）：reply 类响应消息携带父键盘
+        const backMarkup =
+          genericAction.backAfterAction !== false ? parentMarkupFor(text) : undefined;
+        await dispatchGenericKeyboardAction(evt, text, genericButton, genericAction, backMarkup);
         continue outer;
       }
 
@@ -1118,10 +1171,16 @@ async function tgapiMainFlow(
       }
 
       const action = resolved.action;
+      // 按钮「清除上一条消息」：动作执行前删除上一条机器人消息
+      if (action?.clearPreviousMessage === true) {
+        await clearPreviousBotMessage(evt);
+      }
+      // 按钮「点击后返回上一级」（缺省开启）：动作响应消息携带父键盘（根层按钮无父键盘）
+      const backMarkup = action?.backAfterAction !== false ? parentMarkupFor(text) : undefined;
       switch (resolved.func) {
         case "start": {
           if (action?.tgapi_response) {
-            await replyTemplate(evt, action.tgapi_response, "");
+            await replyTemplate(evt, action.tgapi_response, "", {}, backMarkup);
           } else {
             await sendMenu(evt);
           }
@@ -1154,7 +1213,7 @@ async function tgapiMainFlow(
               : null;
           });
           if (!botUser?.appId) {
-            await replyTemplate(evt, action?.tgapi_fail, texts().myApiEmpty);
+            await replyTemplate(evt, action?.tgapi_fail, texts().myApiEmpty, {}, backMarkup);
             break;
           }
           await replyTemplate(
@@ -1166,6 +1225,7 @@ async function tgapiMainFlow(
               api_id: botUser.appId,
               api_hash: botUser.appHash ?? "-",
             },
+            backMarkup,
           );
           break;
         }
@@ -1178,7 +1238,7 @@ async function tgapiMainFlow(
             const label = TGAPI_PLATFORM_LABELS[value] ?? value;
             await replyTemplate(evt, action?.tgapi_success, texts().platformSet, {
               platform: label,
-            });
+            }, backMarkup);
             break;
           }
           // 入口按钮：切换到平台键盘（每行 2 个共 8 个平台按钮 + 返回）
@@ -1226,22 +1286,26 @@ async function tgapiMainFlow(
         case "language": {
           const target = resolveTgApiLanguageValue(action?.tgapi_value);
           if (!target) {
-            await evt.reply("⚠️ 暂时无法切换语言，请稍后重试。");
+            const warn = await evt.reply("⚠️ 暂时无法切换语言，请稍后重试。");
+            await trackBotMessage(warn.message_id);
             break;
           }
           await conversation.external((outside) => {
             outside.session.tgapiLang = target;
           });
           lang = target;
-          await evt.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
+          const confirmMsg = await evt.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target), {
+            ...(backMarkup ? { reply_markup: backMarkup } : {}),
+          });
+          await trackBotMessage(confirmMsg.message_id);
           break;
         }
         case "help": {
-          await replyTemplate(evt, action?.tgapi_response, texts().helpText);
+          await replyTemplate(evt, action?.tgapi_response, texts().helpText, {}, backMarkup);
           break;
         }
         case "support": {
-          await replyTemplate(evt, action?.tgapi_response, texts().supportText);
+          await replyTemplate(evt, action?.tgapi_response, texts().supportText, {}, backMarkup);
           break;
         }
         case "settitle": {
@@ -1269,7 +1333,7 @@ async function tgapiMainFlow(
             await conversation.external((outside) => {
               outside.session.tgapiPrefTitle = value;
             });
-            await replyTemplate(input, action?.tgapi_success, texts().titleSet, { title: value });
+            await replyTemplate(input, action?.tgapi_success, texts().titleSet, { title: value }, backMarkup);
             settled = true;
           }
           break;
@@ -1301,7 +1365,7 @@ async function tgapiMainFlow(
             });
             await replyTemplate(input, action?.tgapi_success, texts().descriptionSet, {
               description: value,
-            });
+            }, backMarkup);
             settled = true;
           }
           break;

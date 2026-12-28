@@ -95,6 +95,8 @@ interface KbFlow {
   prefDesc: string;
   phone: string;
   created: { phone: string; apiId: string; apiHash: string } | null;
+  /** 机器人最后一条消息 id（按钮「清除上一条消息」开关的删除目标） */
+  lastBotMessageId?: number;
   /** 门禁通过后待执行的按钮功能（通用门禁中间件步的续接） */
   pendingFunc?: string;
   pendingAction?: MenuButtonAction;
@@ -167,10 +169,35 @@ export function TgApiKeyboardFlowSim({
   const [kbRows, setKbRows] = useState<CustomKeyboardRow[]>([]);
   const [kbStack, setKbStack] = useState<CustomKeyboardRow[][]>([]);
 
-  const append = (from: "bot" | "user" | "system", text: string): number =>
-    simRef.current?.appendMessage("dm", { from, text }) ?? 0;
+  const append = (from: "bot" | "user" | "system", text: string): number => {
+    const id = simRef.current?.appendMessage("dm", { from, text }) ?? 0;
+    if (from === "bot" && id) {
+      flowRef.current.lastBotMessageId = id;
+    }
+    return id;
+  };
   const sys = (): (typeof TGAPI_SYSTEM_TEXTS)[TgApiLang] => TGAPI_SYSTEM_TEXTS[lang];
   const texts = () => resolveTgApiTexts(cfg, lang);
+
+  /** 按钮「清除上一条消息」（clearPreviousMessage）：删除上一条机器人消息（对应真实端 deleteMessage） */
+  const clearPreviousBotMessage = (): void => {
+    const lastId = flowRef.current.lastBotMessageId;
+    if (!lastId) return;
+    simRef.current?.removeMessage("dm", lastId);
+    flowRef.current.lastBotMessageId = undefined;
+  };
+
+  /**
+   * 按钮「点击后返回上一级」（backAfterAction，缺省开启）：
+   * 真实端经动作响应消息携带父键盘切换，仿真直接把底部键盘切回上一级；
+   * 仅覆盖真实端真实附加父键盘的动作（generic reply 与 my/platform/help/support/language）。
+   */
+  const applyBackAfterAction = (): void => {
+    if (kbStack.length === 0) return;
+    setKbRows(kbStack[kbStack.length - 1]);
+    setKbStack((prev) => prev.slice(0, -1));
+    append("system", "↩ 键盘已返回上一级（真实端经动作响应消息携带父键盘切换）");
+  };
 
   const showMainKeyboard = (): void => {
     setKbRows(keyboard.root.rows);
@@ -441,6 +468,9 @@ export function TgApiKeyboardFlowSim({
         // v2.3 通用动作：与运行端 dispatchGenericKeyboardAction 同一语义的仿真预览
         // （用户消息已由按钮点击/输入框路径显示，此处不再重复追加）
         const genericAction = matched.action;
+        if (genericAction.clearPreviousMessage === true) {
+          clearPreviousBotMessage();
+        }
         if (
           genericAction.tgapi_unlock === true ||
           genericAction.tgapi_relock === true ||
@@ -450,6 +480,7 @@ export function TgApiKeyboardFlowSim({
         }
         if (genericAction.type === "reply") {
           append("bot", genericAction.content?.text || genericAction.text || "（未配置回复内容）");
+          applyBackAfterAction();
         } else if (genericAction.type === "url") {
           append("bot", `🔗 打开链接：${genericAction.url || "（未配置）"}（真实端发送携带 URL 内联按钮的消息）`);
         } else if (genericAction.type === "web_app") {
@@ -489,6 +520,10 @@ export function TgApiKeyboardFlowSim({
       append("bot", texts().unknownInputHint);
       return;
     }
+    // —— 按钮「清除上一条消息」：动作执行前删除上一条机器人消息 ——
+    if (action?.clearPreviousMessage === true) {
+      clearPreviousBotMessage();
+    }
     // —— 通用门禁中间件步（对应运行端 tgapi_unlock / tgapi_relock 检查）——
     if ((action?.tgapi_unlock === true || action?.tgapi_relock === true) && !flow.unlocked) {
       startGate(func, action);
@@ -496,6 +531,16 @@ export function TgApiKeyboardFlowSim({
     }
     flow.stage = "menu";
     dispatchFunc(func, action);
+    // —— 按钮「点击后返回上一级」（缺省开启）：真实端经响应消息携带父键盘的动作在仿真中直接切回上一级 ——
+    if (
+      func === "my" ||
+      func === "platform" ||
+      func === "help" ||
+      func === "support" ||
+      func === "language"
+    ) {
+      applyBackAfterAction();
+    }
   };
 
   /** 私聊输入统一漏斗（对应运行端各 conversation.wait 分支） */

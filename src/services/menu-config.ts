@@ -318,6 +318,15 @@ export interface MenuButtonAction {
   tgapi_relock?: boolean;
   /** v2.3 通用门禁前置验证（所有动作类型可用）：点击先过通用门禁解锁（bots.config.gate） */
   gateRequired?: boolean;
+  /**
+   * 子菜单层级专用：动作执行完成后返回上一级（缺省 = 开启；仅写 false 关闭）。
+   * 内嵌菜单原消息直接切回父菜单（ctx.menu.back）；自定义键盘经动作响应消息携带父键盘。
+   */
+  backAfterAction?: boolean;
+  /**
+   * 动作执行前清除上一条机器人消息（缺省 = 关闭；写 true 开启，deleteMessage 逻辑删除）。
+   */
+  clearPreviousMessage?: boolean;
   /** tgapi_func 类型专用：点击后的响应提示消息（中英双语，先于功能执行发送） */
   tgapi_response?: MenuTgApiResponse;
   /** tgapi_func 类型专用：功能成功消息（中英双语，{{phone}}/{{api_id}}/{{api_hash}} 可用；留空用内置默认） */
@@ -630,6 +639,8 @@ function parseAction(raw: unknown): MenuButtonAction {
   if (verify) action.verify = verify;
   if (source.tgapi_unlock === true) action.tgapi_unlock = true;
   else if (source.tgapi_relock === true) action.tgapi_relock = true;
+  if (source.backAfterAction === false) action.backAfterAction = false;
+  if (source.clearPreviousMessage === true) action.clearPreviousMessage = true;
   // v2.1.16 TGAPI 按钮：功能名仅接受内置功能清单；响应配置中英文都空时不落库
   if (
     source.type === "tgapi_func" &&

@@ -137,11 +137,32 @@ function appendButton(
     (gate.panelRequired ||
       action.gateRequired === true ||
       (!usesTgApiGate && (action.tgapi_unlock === true || action.tgapi_relock === true)));
+  // 按钮「清除上一条消息」+「点击后返回上一级」统一附加层：
+  // 清除 = 动作执行前 deleteMessage 上一条机器人消息（删除失败记录日志不阻断）；
+  // 返回 = 动作完成后原消息内嵌按钮直接切回父菜单（@grammyjs/menu ctx.menu.back，不发送新消息）。
+  const withActionExtras = (handler: (ctx: Context) => void | Promise<void>): (ctx: Context) => Promise<void> => {
+    return async (ctx) => {
+      const botCtx = ctx as unknown as BotContext;
+      if (action.clearPreviousMessage === true && botCtx.session?.lastBotMessageId && ctx.chat?.id) {
+        const lastId = botCtx.session.lastBotMessageId;
+        await ctx.api
+          .deleteMessage(ctx.chat.id, lastId)
+          .then(() => {
+            botCtx.session.lastBotMessageId = undefined;
+          })
+          .catch((error: unknown) => {
+            console.warn(`[menu] clearPreviousMessage deleteMessage ${lastId} failed:`, error);
+          });
+      }
+      await handler(ctx);
+      if (action.backAfterAction !== false && parentId !== MENU_ROOT_ID) {
+        (ctx as unknown as { menu?: { back: () => void } }).menu?.back();
+      }
+    };
+  };
   const withGate = (handler: (ctx: Context) => void | Promise<void>): (ctx: Context) => Promise<void> => {
     if (!gateRequired) {
-      return async (ctx) => {
-        await handler(ctx);
-      };
+      return withActionExtras(handler);
     }
     return async (ctx) => {
       const { ensureGateUnlocked } = await import("@/bot/composers/gate");
@@ -155,7 +176,7 @@ function appendButton(
       const feature = parseBotFeatureConfig(botRow.config, false);
       const ok = await ensureGateUnlocked(gate.botId, feature, ctx as unknown as BotContext);
       if (!ok) return;
-      await handler(ctx);
+      await withActionExtras(handler)(ctx);
       if (action.tgapi_relock === true && ctx.from) {
         const consumed = await consumeTgApiUnlock(gate.botId, BigInt(ctx.from.id));
         if (!consumed) {
@@ -270,7 +291,10 @@ function appendButton(
     case "reply":
     default: {
       menu.text(button.text, withGate(async (ctx) => {
-        await sendContent(ctx, normalizeReplyContent(action));
+        const msgId = await sendContent(ctx, normalizeReplyContent(action));
+        if (msgId) {
+          (ctx as unknown as BotContext).session.lastBotMessageId = msgId;
+        }
       }));
       return;
     }
@@ -352,23 +376,24 @@ export async function renderMenuMarkup(
   return { inline_keyboard: await menu.renderMarkup(ctx) };
 }
 
-async function sendContent(ctx: Context, content: MenuMessageContent): Promise<void> {
-  if (!ctx.chat) return;
+/** 发送按钮回复内容；返回最后一条消息 id（记录到 session.lastBotMessageId 供「清除上一条消息」使用） */
+async function sendContent(ctx: Context, content: MenuMessageContent): Promise<number | undefined> {
+  if (!ctx.chat) return undefined;
   const chatId = ctx.chat.id;
   if (content.type === "photo" && isHttpUrl(content.mediaUrl)) {
-    await ctx.api.sendPhoto(chatId, content.mediaUrl, {
+    const sent = await ctx.api.sendPhoto(chatId, content.mediaUrl, {
       caption: renderMenuTemplate(content.text, varsFromContext(ctx)) || undefined,
     });
-    return;
+    return sent.message_id;
   }
   if (content.type === "video" && isHttpUrl(content.mediaUrl)) {
-    await ctx.api.sendVideo(chatId, content.mediaUrl, {
+    const sent = await ctx.api.sendVideo(chatId, content.mediaUrl, {
       caption: renderMenuTemplate(content.text, varsFromContext(ctx)) || undefined,
     });
-    return;
+    return sent.message_id;
   }
   if (content.type === "media_group" && content.items.length > 0) {
-    await ctx.api.sendMediaGroup(
+    const sent = await ctx.api.sendMediaGroup(
       chatId,
       content.items.map((item) => ({
         type: item.type,
@@ -376,12 +401,13 @@ async function sendContent(ctx: Context, content: MenuMessageContent): Promise<v
         caption: renderMenuTemplate(item.caption, varsFromContext(ctx)) || undefined,
       })),
     );
-    return;
+    return sent.at(-1)?.message_id;
   }
   const text = renderMenuTemplate(content.text, varsFromContext(ctx));
   // v2.1.14：文案为空时不发送空消息（保存时 validateMenuConfig 已拦截空文案，此处兜运行时旧数据）
-  if (!text.trim()) return;
-  await ctx.reply(text);
+  if (!text.trim()) return undefined;
+  const sent = await ctx.reply(text);
+  return sent.message_id;
 }
 
 export function validateMenuConfig(config: BotMenuConfig): MenuValidationResult {
