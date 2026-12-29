@@ -14,7 +14,8 @@ import { adminOnly } from "../filters";
 import { mainMenu } from "../menus";
 import { InlineKeyboard } from "grammy";
 import { htmlEscape } from "@/utils/html";
-import { BOT_TEXT_DEFAULTS, DEFAULT_GROUP_PROMPT_TEXT, renderBotTextVars } from "@/services/bot-messages";
+import { BOT_DEFAULT_LOCALE, BOT_TEXT_DEFAULTS, renderBotTextVars } from "@/services/bot-messages";
+import { botText, replyText, requireBotText } from "./i18n";
 
 /**
  * /start —— 三段式入口（v1.1.3）：
@@ -34,13 +35,14 @@ export async function cmdStart(ctx: BotContext): Promise<void> {
     let chatId: bigint;
     try {
       chatId = BigInt(rawChatId);
-    } catch {
-      await ctx.reply("⚠️ 加群链接不合法，请联系管理员获取新的入群链接。");
+    } catch (error) {
+      console.warn(`[cmd_start] invalid join payload "${payload}":`, error);
+      await replyText(ctx, "join_link_invalid");
       return;
     }
     const settings = await getGroupSettings(chatId);
     if (!settings || settings.enabled === false) {
-      await ctx.reply("⚠️ 该群组未启用加群验证，暂不接受入群申请。");
+      await replyText(ctx, "join_group_disabled");
       return;
     }
     // v2.0.12：基础群不支持 creates_join_request 邀请链接（Telegram 限制），
@@ -65,27 +67,28 @@ export async function cmdStart(ctx: BotContext): Promise<void> {
       inviteLink = acquired.invite_link;
     } catch (error) {
       console.error("cmdStart: acquire invite link failed:", error);
-      await ctx.reply("⚠️ 生成入群链接失败，请稍后重试；若持续失败请联系管理员重新部署该群组。");
+      await replyText(ctx, "join_link_failed");
       return;
     }
     if (!inviteLink) {
-      await ctx.reply("⚠️ 该群组暂无可用的入群链接，请联系管理员后再试。");
+      await replyText(ctx, "join_link_unavailable");
       return;
     }
-    const title = settings.chatTitle ?? "群组";
+    const title = settings.chatTitle ?? botText(ctx, "join_default_group_title");
     // v2.0.12 三态验证渠道文案：群内模式（超级群 auto/显式 group）申请后自动进群、群内按钮验证；
     // 私聊模式保持 v1.1.3 文案（私聊提示、群内零消息）；基础群提示直连入群补验证
     // v3.0.3：与运行时 bootstrap 同一实现（申请链接 = 申请制入群，requestType=telegram）
-    const flowLines =
-      resolveJoinVerifyChannel(settings, chatId, "telegram") === "group"
-        ? "• 提交申请后将自动批准进群，并在群内完成验证\n" +
-          "• 在群内点击验证按钮即可（输入内容其他成员不可见）"
-        : "• 验证提示将由本机器人私聊发送（群里看不到）\n" +
-          "• 按私聊提示输入验证码，校验通过后自动进群";
-    await ctx.reply(
-      `🔐 点击下方按钮申请加入「${title}」。\n\n${flowLines}`,
-      { reply_markup: new InlineKeyboard().url("🔄 申请加入群组", inviteLink) },
+    const flowLines = botText(
+      ctx,
+      resolveJoinVerifyChannel(settings, chatId, "telegram") === "group" ? "join_apply_flow_group" : "join_apply_flow_private",
     );
+    const applyText = botText(ctx, "join_apply_message", { title, flow: flowLines });
+    const buttonLabel = botText(ctx, "join_apply_button");
+    const markup = buttonLabel.trim() ? new InlineKeyboard().url(buttonLabel, inviteLink) : undefined;
+    if (!applyText.trim() && !markup) return;
+    await ctx.reply(applyText.trim() ? applyText : "\u200b", {
+      ...(markup ? { reply_markup: markup } : {}),
+    });
     return;
   }
 
@@ -96,18 +99,19 @@ export async function cmdStart(ctx: BotContext): Promise<void> {
       // 与首次发送文案一致）；code_api 仍走原提示（验证码在用户手里/外部系统）
       if (pending.session.method === "code_self" && pending.session.expectedCode) {
         // v3.0.3：提示文案置空 = 不发送（与 bootstrap 语义一致）
-        const selfPrompt = (pending.settings?.promptText ?? DEFAULT_GROUP_PROMPT_TEXT).trim();
+        const selfPrompt = (pending.settings?.promptText ?? botText(ctx, "group_prompt_default")).trim();
         if (!selfPrompt) return;
         const { sendCodeSelfPrompt } = await import("../verification-prompt");
         await sendCodeSelfPrompt(ctx.api, ctx.from.id, {
           promptText: selfPrompt,
+          t: requireBotText(ctx),
           code: pending.session.expectedCode,
           expiresAt: pending.session.expiresAt,
           contextLabel: "/start resend",
         });
         return;
       }
-      const promptText = (pending.settings?.promptText ?? DEFAULT_GROUP_PROMPT_TEXT).trim();
+      const promptText = (pending.settings?.promptText ?? botText(ctx, "group_prompt_default")).trim();
       // /start 可能在群里输入，有 pending 会话时仍只向用户私聊发送提示。
       // 私聊不受群隐私模式限制，用户直接发送文本即可，无需 force_reply。
       // v3.0.3：提示正文 = 群组「提示文案」整条发送（已合并输码引导），置空 = 不发送。
@@ -125,14 +129,28 @@ export async function cmdStart(ctx: BotContext): Promise<void> {
   // 默认回填当前生效值）；文案值为空串 = 不发送该文本。旧 welcomeText 字段继续兼容
   // 且优先于 texts.start_welcome（同一编辑框的存储位）。
   // v3.0.3：所有文案发送前统一做变量插值（{{bot_name}}/{{bot_username}}/{{chat_title}}）。
-  const texts = ctx.botTexts ?? BOT_TEXT_DEFAULTS;
-  const textVars = {
+  const meVars = {
+    bot_name: ctx.me?.first_name ?? "",
+    bot_username: ctx.me?.username ? `@${ctx.me.username}` : "",
+    chat_title: ctx.chat && "title" in ctx.chat ? (ctx.chat.title ?? "") : "",
+  };
+  const legacyTextVars = {
     botName: ctx.me?.first_name ?? null,
     botUsername: ctx.me?.username ?? null,
     chatTitle: ctx.chat && "title" in ctx.chat ? (ctx.chat.title ?? null) : null,
   };
   const configuredWelcome = ctx.startWelcomeText?.trim();
-  const welcomeTemplate = renderBotTextVars(configuredWelcome || texts.start_welcome || "", textVars);
+  // 旧 welcomeText 字段（单语言）继续兼容且优先；v4.0.9：其他语言仅在管理端为该语言
+  // 显式配置了 start_welcome（textsI18n）时才按语言取值，否则沿用旧欢迎语（保持既有行为）
+  const locale = ctx.locale ?? BOT_DEFAULT_LOCALE;
+  const hasLocaleWelcome =
+    locale !== BOT_DEFAULT_LOCALE && typeof ctx.botTextsI18n?.[locale]?.start_welcome === "string";
+  const welcomeTemplate =
+    configuredWelcome && !hasLocaleWelcome
+      ? renderBotTextVars(configuredWelcome, legacyTextVars)
+      : ctx.t
+        ? ctx.t("start_welcome", meVars)
+        : renderBotTextVars(ctx.botTexts?.start_welcome ?? BOT_TEXT_DEFAULTS.start_welcome ?? "", legacyTextVars);
   const markup =
     ctx.interfaceKeyboardMode && ctx.customKeyboard
       ? ctx.customKeyboard
@@ -149,16 +167,16 @@ export async function cmdStart(ctx: BotContext): Promise<void> {
 
   // 欢迎文案为空：内嵌菜单开启 → 只发菜单提示+菜单；键盘模式 → 只发键盘；全关 → 不发文本
   if (ctx.interfaceMenuEnabled === false) {
-    const text = renderBotTextVars(texts.start_no_menu ?? "", textVars).trim();
-    if (text) await ctx.reply(text);
+    await replyText(ctx, "start_no_menu", meVars);
     return;
   }
   if (ctx.interfaceKeyboardMode && ctx.customKeyboard) {
-    const text = renderBotTextVars(texts.start_keyboard ?? "", textVars).trim();
-    if (text) await ctx.reply(text, { reply_markup: ctx.customKeyboard });
+    const text = botText(ctx, "start_keyboard", meVars).trim();
+    // 键盘模式必须把键盘发出去：文案置空时用零宽字符承载键盘
+    await ctx.reply(text || "\u200b", { reply_markup: ctx.customKeyboard });
     return;
   }
-  const menuHint = renderBotTextVars(texts.menu_hint ?? "", textVars).trim();
+  const menuHint = botText(ctx, "menu_hint", meVars).trim();
   if (menuHint) {
     await ctx.reply(menuHint, {
       // @grammyjs/menu 官方约束：Menu 实例只能发给安装它的 bot —— 菜单 bot 实例
@@ -168,13 +186,24 @@ export async function cmdStart(ctx: BotContext): Promise<void> {
   }
 }
 
+/** 机器人自身信息变量（{{bot_name}} / {{bot_username}} / {{chat_title}}） */
+function meVarsFor(ctx: BotContext): Record<string, string> {
+  return {
+    bot_name: ctx.me?.first_name ?? "",
+    bot_username: ctx.me?.username ? `@${ctx.me.username}` : "",
+    chat_title: ctx.chat && "title" in ctx.chat ? (ctx.chat.title ?? "") : "",
+  };
+}
+
 export async function cmdHelp(ctx: BotContext): Promise<void> {
   // v3.0.2：/help 文案走配置中心（空串 = 不发送）；v3.0.3 支持变量插值
-  const text = renderBotTextVars(ctx.botTexts?.help_text ?? BOT_TEXT_DEFAULTS.help_text ?? "", {
-    botName: ctx.me?.first_name ?? null,
-    botUsername: ctx.me?.username ?? null,
-    chatTitle: ctx.chat && "title" in ctx.chat ? (ctx.chat.title ?? null) : null,
-  }).trim();
+  const text = ctx.t
+    ? ctx.t("help_text", meVarsFor(ctx)).trim()
+    : renderBotTextVars(ctx.botTexts?.help_text ?? BOT_TEXT_DEFAULTS.help_text ?? "", {
+        botName: ctx.me?.first_name ?? null,
+        botUsername: ctx.me?.username ?? null,
+        chatTitle: ctx.chat && "title" in ctx.chat ? (ctx.chat.title ?? null) : null,
+      }).trim();
   if (!text) return;
   await ctx.reply(text, {
     link_preview_options: { is_disabled: true },
@@ -195,74 +224,49 @@ export async function cmdStats(ctx: BotContext): Promise<void> {
     const stats = await getGlobalStats();
 
     if (!stats) {
-      await ctx.reply(
-        "❌ *无法获取统计数据*\n\n" +
-          "请检查数据库连接状态",
-        { parse_mode: "MarkdownV2" },
-      );
+      await replyText(ctx, "cmd_stats_unavailable", {}, { parse_mode: "MarkdownV2" });
       return;
     }
 
-    const currentDateTime = formatDateTime(new Date());
-
-    const statsText =
-      "📊 *TGuard 统计信息*\n" +
-      `⏰ 更新时间：\`${currentDateTime}\`\n\n` +
-      "📈 *总体统计*\n" +
-      `• 总验证请求：\`${stats.total_requests}\`\n` +
-      `• 已通过：\`${stats.approved}\`\n` +
-      `• 已拒绝：\`${stats.rejected}\`\n` +
-      `• 待处理：\`${stats.pending}\`\n` +
-      `• 已过期：\`${stats.expired}\`\n` +
-      `• 通过率：\`${formatRate(stats.approval_rate)}%\`\n\n` +
-      "📅 *今日统计*\n" +
-      `• 今日请求：\`${stats.today_total}\`\n` +
-      `• 今日通过：\`${stats.today_approved}\`\n` +
-      `• 今日通过率：\`${formatRate(stats.today_approval_rate)}%\``;
-
-    await ctx.reply(statsText, { parse_mode: "MarkdownV2" });
-  } catch (error) {
-    console.error("Error in stats command:", error);
-    await ctx.reply(
-      "❌ *获取统计数据时发生错误*\n\n" +
-        "请稍后重试",
+    await replyText(
+      ctx,
+      "cmd_stats",
+      {
+        updated: formatDateTime(new Date()),
+        total_requests: stats.total_requests,
+        approved: stats.approved,
+        rejected: stats.rejected,
+        pending: stats.pending,
+        expired: stats.expired,
+        approval_rate: formatRate(stats.approval_rate),
+        today_total: stats.today_total,
+        today_approved: stats.today_approved,
+        today_approval_rate: formatRate(stats.today_approval_rate),
+      },
       { parse_mode: "MarkdownV2" },
     );
+  } catch (error) {
+    console.error("Error in stats command:", error);
+    await replyText(ctx, "cmd_stats_fail", {}, { parse_mode: "MarkdownV2" });
   }
 }
 
 export async function cmdApi(ctx: BotContext): Promise<void> {
   if (ctx.chat?.type !== "private") {
-    await ctx.reply("⚠️ 为避免泄露 API Key，请在与机器人的私聊中使用此命令");
+    await replyText(ctx, "cmd_api_private_only");
     return;
   }
 
   try {
     const apiConfig = config.api;
-
-    let apiText: string;
     if (apiConfig.enable) {
-      apiText =
-        "🔌 *API 状态：已启用*\n\n" +
-        "🌐 *服务器地址：*\n" +
-        `\`${apiConfig.baseUrl}\`\n\n` +
-        "🔑 *API Key：*\n" +
-        `\`${apiConfig.apiKey}\`\n\n` +
-        "⚠️ *注意：请妥善保管您的 API Key*";
+      await replyText(ctx, "cmd_api_enabled", { base_url: apiConfig.baseUrl, api_key: apiConfig.apiKey }, { parse_mode: "MarkdownV2" });
     } else {
-      apiText =
-        "🔌 *API 状态：未启用*\n\n" +
-        "请在配置文件中设置 `api.enable = true` 来启用 API 功能";
+      await replyText(ctx, "cmd_api_disabled", {}, { parse_mode: "MarkdownV2" });
     }
-
-    await ctx.reply(apiText, { parse_mode: "MarkdownV2" });
   } catch (error) {
     console.error("Error in api command:", error);
-    await ctx.reply(
-      "❌ *获取 API 信息时发生错误*\n\n" +
-        "请稍后重试",
-      { parse_mode: "MarkdownV2" },
-    );
+    await replyText(ctx, "cmd_api_fail", {}, { parse_mode: "MarkdownV2" });
   }
 }
 

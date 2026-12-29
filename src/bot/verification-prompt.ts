@@ -1,6 +1,6 @@
 import type { Api } from "grammy";
 import { htmlEscape } from "@/utils/html";
-import { DEFAULT_GROUP_PROMPT_TEXT } from "@/services/bot-messages";
+import { DEFAULT_GROUP_PROMPT_TEXT, type BotTextResolver } from "@/services/bot-messages";
 
 /**
  * code_self 验证方式（v1.1.7）的私聊验证码提示 —— 机器人自生成验证码，
@@ -29,16 +29,10 @@ export function buildCodeSelfPromptHTML(
   promptText: string,
   code: string,
   expiresAt: Date,
+  t: BotTextResolver,
 ): string {
   const minutes = Math.max(1, Math.round((expiresAt.getTime() - Date.now()) / 60000));
-  return (
-    htmlEscape(promptText) +
-    "\n\n" +
-    `您的入群验证码：<b>${htmlEscape(code)}</b>` +
-    "\n\n" +
-    `⏱ 验证码 ${minutes} 分钟内有效，请在下方输入框直接发送上述验证码，` +
-    "无需回复本消息。验证通过后将自动批准入群。请勿把验证码泄露给他人。"
-  );
+  return t("code_self_dm_prompt", { prompt: htmlEscape(promptText), code: htmlEscape(code), minutes });
 }
 
 export interface CodeSelfPromptDelivery {
@@ -56,12 +50,12 @@ export interface CodeSelfPromptDelivery {
 export async function sendCodeSelfPrompt(
   api: Api,
   userId: number,
-  options: { promptText: string; code: string; expiresAt: Date; contextLabel: string },
+  options: { promptText: string; code: string; expiresAt: Date; contextLabel: string; t: BotTextResolver },
 ): Promise<CodeSelfPromptDelivery> {
   try {
     await api.sendMessage(
       userId,
-      buildCodeSelfPromptHTML(options.promptText, options.code, options.expiresAt),
+      buildCodeSelfPromptHTML(options.promptText, options.code, options.expiresAt, options.t),
       {
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },

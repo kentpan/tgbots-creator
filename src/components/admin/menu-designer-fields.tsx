@@ -1,12 +1,11 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { TgSimulator } from "@/components/admin/tg-simulator";
 import {
   ContentEditor,
   NodeEditor,
-  findNode,
-  uid,
+  createDesignerActions,
   type DesignerState,
   type MenuCommandOption,
   type VerificationMethodOption,
@@ -14,10 +13,7 @@ import {
 import {
   MENU_MAX_BUTTONS_PER_ROW,
   MENU_MAX_DEPTH,
-  countMenuStats,
   type BotMenuConfig,
-  type MenuActionType,
-  type MenuButtonAction,
   type MenuNode,
 } from "@/services/menu-config";
 
@@ -59,7 +55,6 @@ export function MenuDesignerFields({
 }) {
   const [nodeId, setNodeId] = useState("root");
   const [selected, setSelected] = useState<{ path: string[]; buttonId: string } | null>(null);
-  const counter = useRef(0);
 
   const mutateConfig = (mutator: (draft: BotMenuConfig) => void): void => {
     const draft: BotMenuConfig = JSON.parse(JSON.stringify(config));
@@ -68,121 +63,8 @@ export function MenuDesignerFields({
   };
 
   const actions = useMemo<DesignerState["actions"]>(
-    () => ({
-      addRow: (path) => {
-        const id = uid("r", counter);
-        mutateConfig((draft) => {
-          findNode(draft.root, path).rows.push({ id, buttons: [] });
-        });
-      },
-      moveRow: (path, rowIndex, direction) => {
-        mutateConfig((draft) => {
-          const rows = findNode(draft.root, path).rows;
-          const target = rowIndex + direction;
-          if (target < 0 || target >= rows.length) return;
-          const [row] = rows.splice(rowIndex, 1);
-          rows.splice(target, 0, row);
-        });
-      },
-      deleteRow: (path, rowId) => {
-        mutateConfig((draft) => {
-          const node = findNode(draft.root, path);
-          node.rows = node.rows.filter((row) => row.id !== rowId);
-        });
-        setSelected(null);
-      },
-      addButton: (path, rowId) => {
-        const id = uid("b", counter);
-        mutateConfig((draft) => {
-          const node = findNode(draft.root, path);
-          for (const row of node.rows) {
-            if (row.id !== rowId) continue;
-            row.buttons.push({
-              id,
-              text: `按钮 ${row.buttons.length + 1}`,
-              action: { type: "reply", text: "你好！" },
-            });
-            break;
-          }
-        });
-        setSelected({ path, buttonId: id });
-      },
-      selectButton: (path, buttonId) => setSelected({ path, buttonId }),
-      updateButton: (path, buttonId, mutator) => {
-        mutateConfig((draft) => {
-          for (const row of findNode(draft.root, path).rows) {
-            const button = row.buttons.find((item) => item.id === buttonId);
-            if (button) {
-              mutator(button);
-              return;
-            }
-          }
-        });
-      },
-      deleteButton: (path, buttonId) => {
-        mutateConfig((draft) => {
-          for (const row of findNode(draft.root, path).rows) {
-            row.buttons = row.buttons.filter((item) => item.id !== buttonId);
-          }
-        });
-        setSelected(null);
-        if (nodeId === buttonId) setNodeId(path.length > 0 ? path[path.length - 1] : "root");
-      },
-      changeActionType: (path, buttonId, value) => {
-        mutateConfig((draft) => {
-          for (const row of findNode(draft.root, path).rows) {
-            const button = row.buttons.find((item) => item.id === buttonId);
-            if (!button) continue;
-            const type = value as MenuActionType;
-            const nextAction: MenuButtonAction = { type };
-            if (type === "reply") {
-              nextAction.text = "你好！";
-              nextAction.content = { type: "text", text: "你好！", mediaUrl: "", items: [] };
-            }
-            if (type === "verify") {
-              nextAction.verify = {
-                method_id: "",
-                input_hint_text: "",
-                prompt_text: "",
-                success_text: "",
-                fail_text: "",
-              };
-            }
-            if (type === "url" || type === "web_app") nextAction.url = "https://";
-            if (type === "switch_inline" || type === "switch_inline_current") nextAction.switch_query = "";
-            if (type === "command") nextAction.target = "";
-            button.action = nextAction;
-            button.submenu = undefined;
-            break;
-          }
-        });
-      },
-      createSubmenu: (path, buttonId) => {
-        mutateConfig((draft) => {
-          for (const row of findNode(draft.root, path).rows) {
-            const button = row.buttons.find((item) => item.id === buttonId);
-            if (!button) continue;
-            button.submenu = { rows: [] };
-            break;
-          }
-        });
-        setNodeId(buttonId);
-        setSelected({ path, buttonId });
-      },
-      deleteSubmenu: (path, buttonId) => {
-        mutateConfig((draft) => {
-          for (const row of findNode(draft.root, path).rows) {
-            const button = row.buttons.find((item) => item.id === buttonId);
-            if (!button) continue;
-            button.submenu = undefined;
-            button.action = { type: "reply", text: "该子菜单已被删除" };
-            break;
-          }
-        });
-        if (nodeId === buttonId) setNodeId("root");
-      },
-      enterSubmenu: (buttonId) => setNodeId(buttonId),
-    }),
+    () =>
+      createDesignerActions({ config, mutateConfig, setSelected, setNodeId, nodeId }),
     // config 变化时重建 actions（闭包读取最新 config 草稿）
     [nodeId, config],
   );

@@ -46,7 +46,13 @@ import {
   TGAPI_TEXTS_EN,
   TGAPI_TEXTS_ZH,
   tgApiInterfaceMode,
+  type TgApiBotConfig,
 } from "@/services/tgapi-config";
+import {
+  I18nTextField,
+  makeI18nTextValue,
+  type I18nTextValue,
+} from "@/components/admin/i18n-text-field";
 import type { CustomKeyboardConfig } from "@/services/custom-keyboard";
 import { emptyKeyboardOptions } from "@/components/admin/custom-keyboard-editor";
 import { CustomKeyboardDesigner } from "@/components/admin/custom-keyboard-dialog";
@@ -65,6 +71,34 @@ import {
   type DesignerBotInfo,
 } from "./bot-designer-shared";
 import { useDesignerSimChat } from "./use-designer-sim-chat";
+
+/** v4.0.9：TGAPI 全部文案的初值（中文/英文预填内置默认值，追加语言原样回显） */
+function readTgApiTextValues(cfg: TgApiBotConfig): Record<string, I18nTextValue> {
+  const values: Record<string, I18nTextValue> = {};
+  const locales = Object.keys(cfg.texts ?? {}).filter((locale) => locale !== "zh");
+  for (const field of TGAPI_TEXT_FIELD_KEYS) {
+    const extra: Record<string, string> = {
+      en: cfg.texts?.en?.[field.name] ?? TGAPI_TEXTS_EN[field.name],
+    };
+    for (const locale of locales) {
+      const text = cfg.texts?.[locale]?.[field.name];
+      if (typeof text === "string") extra[locale] = text;
+    }
+    values[field.name] = makeI18nTextValue(
+      cfg.texts?.zh?.[field.name] ?? TGAPI_TEXTS_ZH[field.name],
+      extra,
+    );
+  }
+  return values;
+}
+
+/** v4.0.9：TGAPI 文案分组（按键前缀归类，弹窗内折叠展示） */
+function tgApiTextGroup(name: string): { id: string; title: string } {
+  if (name.startsWith("support")) return { id: "support", title: "💬 客服支持 / 用户反馈" };
+  if (name.startsWith("sys")) return { id: "sys", title: "⚙️ 系统提示" };
+  if (name.startsWith("platformLabel")) return { id: "platform", title: "📱 平台按钮文案" };
+  return { id: "core", title: "💬 对话消息" };
+}
 
 /**
  * TGAPI 申请机器人「菜单和键盘」统一弹窗（v2.3 重构：独立组件，仅 TGAPI 全模块形态）：
@@ -209,6 +243,13 @@ export function TgApiMenuKeyboardDialog({
   // —— 内嵌按钮配置状态（按钮树 + 双语欢迎语；配置 → 仿真屏实时呈现） ——
   const [zhStart, setZhStart] = useState(cfg.texts?.zh?.start?.trim() || TGAPI_TEXTS_ZH.start);
   const [enStart, setEnStart] = useState(cfg.texts?.en?.start?.trim() || TGAPI_TEXTS_EN.start);
+  /** v4.0.9 全部文案（含英文与追加语言）：start 的中文/英文与仿真屏状态同步 */
+  const [tgapiTexts, setTgapiTexts] = useState<Record<string, I18nTextValue>>(() => readTgApiTextValues(cfg));
+  /** v4.0.9 本弹窗文案已使用过的语言 key（添加语言下拉候选，便于复用） */
+  const knownTextLocales = useMemo(
+    () => [...new Set(Object.values(tgapiTexts).flatMap((item) => Object.keys(item.i18n)))],
+    [tgapiTexts],
+  );
   const counter = useRef(0);
   const [menuRoot, setMenuRoot] = useState<MenuNode>(() => {
     if (bot) {
@@ -365,6 +406,9 @@ export function TgApiMenuKeyboardDialog({
         draft.action = { type: "back" };
       } else if (type === "reply") {
         draft.action = { type: "reply", text: "你好！", content: { type: "text", text: "你好！", mediaUrl: "", items: [] } };
+      } else if (type === "support") {
+        // v4.0.8 客服支持 / 用户反馈（工单）：无额外按钮级字段
+        draft.action = { type: "support" };
       } else if (type === "url") {
         draft.action = { type: "url", url: "https://" };
       } else {
@@ -661,6 +705,22 @@ export function TgApiMenuKeyboardDialog({
                 />
                 </div>
 
+                {/* v4.0.9 文案表单字段（text_<lang>_<key>）：统一组件受控，提交时经隐藏字段随表单上传 */}
+                {TGAPI_TEXT_FIELD_KEYS.flatMap((field) =>
+                  Object.entries(
+                    field.name === "start"
+                      ? { zh: zhStart, ...(tgapiTexts.start?.i18n ?? {}), en: enStart }
+                      : { zh: tgapiTexts[field.name]?.zh ?? "", ...(tgapiTexts[field.name]?.i18n ?? {}) },
+                  ).map(([locale, text]) => (
+                    <input
+                      key={`text_${locale}_${field.name}`}
+                      type="hidden"
+                      name={`text_${locale}_${field.name}`}
+                      value={text}
+                    />
+                  )),
+                )}
+
                 {/* 4️⃣ 消息配置（中英双语；当前仿真语言文案实时同步仿真屏）可折叠, 默认收起 */}
                 <div id="tgapi-text-config" className="scroll-mt-16 rounded-lg border bg-muted/20">
                   <button
@@ -668,66 +728,60 @@ export function TgApiMenuKeyboardDialog({
                     onClick={() => setMsgConfigOpen((v) => !v)}
                     className="flex w-full items-center justify-between px-4 py-3 text-left"
                   >
-                    <span className="text-sm font-semibold">4️⃣ 💬 消息配置（中英文双语：按用户语言自动识别，「✅ 语言」按钮可手动切换）</span>
+                    <span className="text-sm font-semibold">4️⃣ 💬 消息配置（中文 + 英文，可追加语言：按用户语言自动识别，「✅ 语言」按钮可手动切换）</span>
                     <span className="text-xs text-muted-foreground">{msgConfigOpen ? "收起 ▲" : "展开 ▼"}</span>
                   </button>
                   {msgConfigOpen ? (
-                    <div className="space-y-3 px-4 pb-4">
-                  <div className="space-y-1">
-                    <label className="text-sm font-medium" htmlFor={`text-zh-start-${suffix}`}>
-                      中文欢迎语（START_TEXT · 初始消息正文，右侧仿真屏实时预览）
-                    </label>
-                    <textarea
-                      id={`text-zh-start-${suffix}`}
-                      name="text_zh_start"
-                      rows={4}
-                      value={zhStart}
-                      onChange={(event) => setZhStart(event.target.value)}
-                      className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-sm font-medium" htmlFor={`text-en-start-${suffix}`}>
-                      English 欢迎语（START_TEXT · 初始消息正文）
-                    </label>
-                    <textarea
-                      id={`text-en-start-${suffix}`}
-                      name="text_en_start"
-                      rows={4}
-                      value={enStart}
-                      onChange={(event) => setEnStart(event.target.value)}
-                      className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"
-                    />
-                  </div>
-                  {TGAPI_TEXT_FIELD_KEYS.filter((field) => field.name !== "start").map((field) => (
-                    <div key={field.name} className="grid gap-3 md:grid-cols-2">
-                      <div className="space-y-1">
-                        <label className="text-sm font-medium" htmlFor={`text-zh-${field.name}-${suffix}`}>
-                          中文 · {field.label}
-                        </label>
-                        <textarea
-                          id={`text-zh-${field.name}-${suffix}`}
-                          name={`text_zh_${field.name}`}
-                          rows={2}
-                          defaultValue={cfg.texts?.zh?.[field.name] ?? TGAPI_TEXTS_ZH[field.name]}
-                          className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-sm font-medium" htmlFor={`text-en-${field.name}-${suffix}`}>
-                          English · {field.label}
-                        </label>
-                        <textarea
-                          id={`text-en-${field.name}-${suffix}`}
-                          name={`text_en_${field.name}`}
-                          rows={2}
-                          defaultValue={cfg.texts?.en?.[field.name] ?? TGAPI_TEXTS_EN[field.name]}
-                          className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"
-                        />
-                      </div>
+                    <div className="space-y-2 px-4 pb-4">
+                      {(["core", "support", "sys", "platform"] as const).map((groupId) => {
+                        const fields = TGAPI_TEXT_FIELD_KEYS.filter(
+                          (field) => tgApiTextGroup(field.name).id === groupId,
+                        );
+                        if (fields.length === 0) return null;
+                        const title = tgApiTextGroup(fields[0].name).title;
+                        return (
+                          <details key={groupId} open={groupId === "core"} className="rounded-lg border bg-background/60">
+                            <summary className="cursor-pointer px-3 py-2 text-[13px] font-semibold">
+                              {title}
+                              <span className="ml-2 text-xs font-normal text-muted-foreground">{fields.length} 条 · 留空 = 不发送 / 不显示</span>
+                            </summary>
+                            <div className="space-y-3 border-t px-3 py-3">
+                              {fields.map((field) => {
+                                const value =
+                                  field.name === "start"
+                                    ? makeI18nTextValue(zhStart, {
+                                        ...tgapiTexts.start?.i18n,
+                                        en: enStart,
+                                      })
+                                    : tgapiTexts[field.name] ??
+                                      makeI18nTextValue(
+                                        TGAPI_TEXTS_ZH[field.name],
+                                        { en: TGAPI_TEXTS_EN[field.name] },
+                                      );
+                                return (
+                                  <I18nTextField
+                                    key={field.name}
+                                    idPrefix={`tgapi-text-${field.name}-${suffix}`}
+                                    label={field.label}
+                                    knownLocales={knownTextLocales}
+                                    // 按钮文案类字段用单行输入框（Telegram 按钮文字不含换行），消息类用多行
+                                    rows={field.name === "start" || field.name === "helpText" ? 4 : /Label$|Button$/.test(field.name) ? 1 : 2}
+                                    value={value}
+                                    onChange={(next) => {
+                                      if (field.name === "start") {
+                                        setZhStart(next.zh);
+                                        setEnStart(next.i18n.en ?? "");
+                                      }
+                                      setTgapiTexts((prev) => ({ ...prev, [field.name]: next }));
+                                    }}
+                                  />
+                                );
+                              })}
+                            </div>
+                          </details>
+                        );
+                      })}
                     </div>
-                  ))}
-                  </div>
                   ) : <></>}
                 </div>
 

@@ -30,7 +30,8 @@ export type MenuActionType =
   | "switch_inline"
   | "switch_inline_current"
   | "command"
-  | "tgapi_func";
+  | "tgapi_func"
+  | "support";
 
 /**
  * TGAPI 指令消息槽位定义（v2.1.16）：每个固定指令中可配置的消息（发送消息 /
@@ -333,11 +334,53 @@ export interface MenuButtonAction {
   tgapi_success?: MenuTgApiResponse;
   /** tgapi_func 类型专用：功能失败消息（中英双语，{{error}} 可用；留空用内置默认） */
   tgapi_fail?: MenuTgApiResponse;
+  /**
+   * v4.0.8 「发送一条消息」附加的消息内嵌按钮（action.type="reply" 专用）：与「消息内嵌按钮」
+   * TAB 同一 MenuNode 结构（行/按钮/子菜单树），仅附在该按钮发出的这一条消息底部。
+   * 未配置或没有按钮 = 不附带内嵌按钮。
+   */
+  inlineButtons?: MenuNode;
+}
+
+/** 语言 key 校验：ISO 639-1 小写两字母，可带 -地区（如 zh、en、de、pt-br） */
+export const LOCALE_KEY_PATTERN = /^[a-z]{2}(-[a-z]{2,4})?$/;
+
+/** v4.0.9 i18n：按钮文案的其他语言（语言 key → 文案；中文即按钮的 text 字段） */
+export type ButtonTextI18n = Record<string, string>;
+
+/** 解析按钮文案的多语言表：语言 key 合法且文案非空才保留；无有效项 = undefined */
+export function parseTextI18n(raw: unknown): ButtonTextI18n | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const out: ButtonTextI18n = {};
+  for (const [locale, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!LOCALE_KEY_PATTERN.test(locale) || typeof value !== "string") continue;
+    const text = value.trim();
+    if (text) out[locale] = text.slice(0, 64);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * v4.0.9 i18n：按用户语言取按钮文案 —— 中文语言 = text；其他语言取 textI18n[语言]，
+ * 未填写时用中文原文（按钮必须始终有文字）。
+ */
+export function localizedButtonText(
+  locale: string | null | undefined,
+  button: { text: string; textI18n?: ButtonTextI18n },
+): string {
+  const current = locale ?? "zh";
+  if (current !== "zh") {
+    const own = button.textI18n?.[current];
+    if (typeof own === "string" && own.trim()) return own;
+  }
+  return button.text;
 }
 
 export interface MenuButton {
   id: string;
   text: string;
+  /** v4.0.9 i18n：英文及其他语言的按钮文案（渲染时按用户语言取值） */
+  textI18n?: ButtonTextI18n;
   action: MenuButtonAction;
   submenu?: MenuNode;
 }
@@ -553,6 +596,7 @@ const ACTION_TYPES: MenuActionType[] = [
   "switch_inline_current",
   "command",
   "tgapi_func",
+  "support",
 ];
 
 export function isHttpUrl(value: string): boolean {
@@ -625,7 +669,12 @@ function parseTgApiResponse(raw: unknown): MenuTgApiResponse | undefined {
   return { zh, en };
 }
 
-function parseAction(raw: unknown): MenuButtonAction {
+/** 判断按钮动作是否附带消息内嵌按钮（有按钮行才视为附带） */
+export function hasInlineButtons(action: Pick<MenuButtonAction, "type" | "inlineButtons">): boolean {
+  return action.type === "reply" && Boolean(action.inlineButtons && countMenuStats(action.inlineButtons).buttons > 0);
+}
+
+function parseAction(raw: unknown, depth: number): MenuButtonAction {
   const fallback: MenuButtonAction = { type: "reply", text: "" };
   if (typeof raw !== "object" || raw === null) return fallback;
   const source = raw as Partial<MenuButtonAction>;
@@ -668,6 +717,12 @@ function parseAction(raw: unknown): MenuButtonAction {
     action.content = content;
     if (content.text) action.text = content.text;
   }
+  // v4.0.8 「发送一条消息」附加的内嵌按钮：与主菜单同一节点解析（行/列/深度限额统一收口），
+  // 视为该按钮所在层级的下一级；没有有效按钮时不落库
+  if (source.type === "reply") {
+    const attached = parseNode(source.inlineButtons, depth + 1);
+    if (attached && countMenuStats(attached).buttons > 0) action.inlineButtons = attached;
+  }
   return action;
 }
 
@@ -689,7 +744,8 @@ function parseNode(raw: unknown, depth: number): MenuNode | null {
         const parsed: MenuButton = {
           id: typeof b.id === "string" && b.id.trim() ? b.id.trim().slice(0, 24) : "",
           text: text.slice(0, 64),
-          action: parseAction(b.action),
+          ...(parseTextI18n(b.textI18n) ? { textI18n: parseTextI18n(b.textI18n) } : {}),
+          action: parseAction(b.action, depth),
         };
         if (parsed.action.type === "submenu") {
           const child = depth < MENU_MAX_DEPTH ? parseNode((b as Partial<MenuButton>).submenu, depth + 1) : null;
@@ -706,6 +762,14 @@ function parseNode(raw: unknown, depth: number): MenuNode | null {
     rows.push({ id: typeof r.id === "string" ? r.id : "", buttons });
   }
   return { rows };
+}
+
+/**
+ * v4.0.8 自定义键盘按钮「发送一条消息」附加的内嵌按钮解析入口：与消息内嵌按钮
+ * TAB 的节点解析同一实现（services/custom-keyboard.ts 的键盘解析器调用）。
+ */
+export function parseMenuNode(raw: unknown, depth: number): MenuNode | null {
+  return parseNode(raw, depth);
 }
 
 export function parseBotMenuConfig(raw: string | null | undefined): BotMenuConfig {
@@ -853,6 +917,13 @@ export function countMenuStats(node: MenuNode): { buttons: number; submenus: num
         buttons += child.buttons;
         submenus += child.submenus;
         depth = Math.max(depth, 1 + child.depth);
+      }
+      // v4.0.8 「发送一条消息」附加的内嵌按钮计入总数与层级（不计入子菜单数）
+      if (hasInlineButtons(button.action) && button.action.inlineButtons) {
+        const attached = countMenuStats(button.action.inlineButtons);
+        buttons += attached.buttons;
+        submenus += attached.submenus;
+        depth = Math.max(depth, 1 + attached.depth);
       }
     }
   }

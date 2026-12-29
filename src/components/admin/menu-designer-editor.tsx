@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { I18nTextField, makeI18nTextValue } from "@/components/admin/i18n-text-field";
+import { useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -28,6 +29,7 @@ import {
   TGAPI_PLATFORM_LABELS,
   type MenuActionType,
   type MenuButton,
+  type MenuButtonAction,
   type MenuMediaItem,
   type MenuMessageContent,
   type MenuNode,
@@ -76,6 +78,8 @@ export const ACTION_OPTIONS: { value: MenuActionType; label: string }[] = [
   { value: "verify", label: "外部验证 API（点击后要求回复验证码核验）" },
   { value: "switch_inline", label: "切换到其他聊天的内联查询" },
   { value: "switch_inline_current", label: "在当前聊天输入框预填内容" },
+  // v4.0.8 客服支持 / 用户反馈：所有机器人通用的工单交互（提交工单 / 我的工单）
+  { value: "support", label: "客服支持 / 用户反馈（提交工单，客服在后台「用户反馈」回复）" },
 ];
 
 /** TGAPI 机器人非设计器形态：通用交互选项 */
@@ -135,6 +139,219 @@ export function findButton(root: MenuNode, path: string[], buttonId: string): Me
     if (button) return button;
   }
   return null;
+}
+
+/** 行/按钮 id 序号（模块级；id 只需在一份配置内唯一，不参与渲染） */
+let designerIdSeq = 0;
+
+function nextDesignerId(prefix: string): string {
+  designerIdSeq += 1;
+  return uid(prefix, { current: designerIdSeq });
+}
+
+/**
+ * v4.0.8 按钮树操作实现（MenuDesignerFields 与「发送一条消息」附加内嵌按钮编辑器共用）：
+ * config 为当前编辑的菜单配置（root = 被编辑的节点树），mutateConfig 由宿主提供把草稿写回
+ * （主菜单 = onChange 整份配置；附加内嵌按钮 = 写回所属按钮 action.inlineButtons）。
+ */
+export function createDesignerActions(args: {
+  config: DesignerMenuConfig;
+  mutateConfig: (mutator: (draft: DesignerMenuConfig) => void) => void;
+  setSelected: (selected: { path: string[]; buttonId: string } | null) => void;
+  setNodeId: (nodeId: string) => void;
+  nodeId: string;
+}): DesignerState["actions"] {
+  const { config, mutateConfig, setSelected, setNodeId, nodeId } = args;
+  return {
+    addRow: (path) => {
+      const id = nextDesignerId("r");
+      mutateConfig((draft) => {
+        findNode(draft.root, path).rows.push({ id, buttons: [] });
+      });
+    },
+    moveRow: (path, rowIndex, direction) => {
+      mutateConfig((draft) => {
+        const rows = findNode(draft.root, path).rows;
+        const target = rowIndex + direction;
+        if (target < 0 || target >= rows.length) return;
+        const [row] = rows.splice(rowIndex, 1);
+        rows.splice(target, 0, row);
+      });
+    },
+    deleteRow: (path, rowId) => {
+      mutateConfig((draft) => {
+        const node = findNode(draft.root, path);
+        node.rows = node.rows.filter((row) => row.id !== rowId);
+      });
+      setSelected(null);
+    },
+    addButton: (path, rowId) => {
+      const id = nextDesignerId("b");
+      mutateConfig((draft) => {
+        const node = findNode(draft.root, path);
+        for (const row of node.rows) {
+          if (row.id !== rowId) continue;
+          row.buttons.push({
+            id,
+            text: `按钮 ${row.buttons.length + 1}`,
+            action: { type: "reply", text: "你好！" },
+          });
+          break;
+        }
+      });
+      setSelected({ path, buttonId: id });
+    },
+    selectButton: (path, buttonId) => setSelected({ path, buttonId }),
+    updateButton: (path, buttonId, mutator) => {
+      mutateConfig((draft) => {
+        for (const row of findNode(draft.root, path).rows) {
+          const button = row.buttons.find((item) => item.id === buttonId);
+          if (button) {
+            mutator(button);
+            return;
+          }
+        }
+      });
+    },
+    deleteButton: (path, buttonId) => {
+      mutateConfig((draft) => {
+        for (const row of findNode(draft.root, path).rows) {
+          row.buttons = row.buttons.filter((item) => item.id !== buttonId);
+        }
+      });
+      setSelected(null);
+      if (nodeId === buttonId) setNodeId(path.length > 0 ? path[path.length - 1] : "root");
+    },
+    changeActionType: (path, buttonId, value) => {
+      mutateConfig((draft) => {
+        for (const row of findNode(draft.root, path).rows) {
+          const button = row.buttons.find((item) => item.id === buttonId);
+          if (!button) continue;
+          const type = value as MenuActionType;
+          const nextAction: MenuButtonAction = { type };
+          if (type === "reply") {
+            nextAction.text = "你好！";
+            nextAction.content = { type: "text", text: "你好！", mediaUrl: "", items: [] };
+          }
+          if (type === "verify") {
+            nextAction.verify = {
+              method_id: "",
+              input_hint_text: "",
+              prompt_text: "",
+              success_text: "",
+              fail_text: "",
+            };
+          }
+          if (type === "url" || type === "web_app") nextAction.url = "https://";
+          if (type === "switch_inline" || type === "switch_inline_current") nextAction.switch_query = "";
+          if (type === "command") nextAction.target = "";
+          button.action = nextAction;
+          button.submenu = undefined;
+          break;
+        }
+      });
+    },
+    createSubmenu: (path, buttonId) => {
+      mutateConfig((draft) => {
+        for (const row of findNode(draft.root, path).rows) {
+          const button = row.buttons.find((item) => item.id === buttonId);
+          if (!button) continue;
+          button.submenu = { rows: [] };
+          break;
+        }
+      });
+      setNodeId(buttonId);
+      setSelected({ path, buttonId });
+    },
+    deleteSubmenu: (path, buttonId) => {
+      mutateConfig((draft) => {
+        for (const row of findNode(draft.root, path).rows) {
+          const button = row.buttons.find((item) => item.id === buttonId);
+          if (!button) continue;
+          button.submenu = undefined;
+          button.action = { type: "reply", text: "该子菜单已被删除" };
+          break;
+        }
+      });
+      if (nodeId === buttonId) setNodeId("root");
+    },
+    enterSubmenu: (buttonId) => setNodeId(buttonId),
+  };
+}
+
+/**
+ * v4.0.8「发送一条消息」附加的消息内嵌按钮编辑器：与「消息内嵌按钮」TAB 完全同一套
+ * NodeEditor + SelectedButtonPanel（行/按钮 CRUD、子菜单树、交互下拉、门禁解锁开关逐字同源），
+ * 区别仅在数据落点 —— 写回所属按钮 action.inlineButtons，仅附在该按钮发出的这一条消息底部。
+ */
+export function AttachedInlineButtonsEditor({
+  state,
+  node,
+  onChange,
+  levelName,
+}: {
+  /** 宿主状态（指令库/验证方式/TGAPI 选项等沿用；config/selected/actions 由本编辑器自备） */
+  state: Omit<DesignerState, "config" | "selected" | "actions">;
+  node: MenuNode;
+  onChange: (next: MenuNode) => void;
+  levelName: React.ReactNode;
+}) {
+  const [selected, setSelected] = useState<{ path: string[]; buttonId: string } | null>(null);
+  const [, setNodeId] = useState("root");
+  // 内容正文不参与附加内嵌按钮编辑（仅按钮树），占位空正文即可
+  const config = useMemo<DesignerMenuConfig>(
+    () => ({ content: { type: "text", text: "", mediaUrl: "", items: [] }, root: node }),
+    [node],
+  );
+  const mutateConfig = (mutator: (draft: DesignerMenuConfig) => void): void => {
+    const draft: DesignerMenuConfig = JSON.parse(JSON.stringify(config));
+    mutator(draft);
+    onChange(draft.root);
+  };
+  const actions = useMemo(
+    () => createDesignerActions({ config, mutateConfig, setSelected, setNodeId, nodeId: "root" }),
+    // config 变化时重建 actions（闭包读取最新 config 草稿，与 MenuDesignerFields 同规则）
+    [config],
+  );
+  const nested: DesignerState = { ...state, config, selected, actions, baseDepth: (state.baseDepth ?? 1) + 1 };
+  return (
+    <div className="space-y-3 rounded-md border border-primary/30 bg-muted/20 p-3">
+      <NodeEditor
+        node={node}
+        levelName={levelName}
+        path={[]}
+        depth={(state.baseDepth ?? 1) + 1}
+        state={nested}
+        isRoot
+        hidePreviewButton
+      />
+    </div>
+  );
+}
+
+/**
+ * v4.0.8「添加消息内嵌按钮」开关行：开启 = 为该条发送的消息配置底部内嵌按钮
+ * （按钮配置与「消息内嵌按钮」TAB 同一编辑器）。
+ */
+export function InlineButtonsSwitch({
+  checked,
+  onCheckedChange,
+}: {
+  checked: boolean;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2">
+      <div className="min-w-0 pr-3">
+        <p className="font-medium">💬 添加消息内嵌按钮</p>
+        <p className="leading-relaxed text-muted-foreground">
+          开启后可为该条发送的消息配置底部内嵌按钮（配置方式与「消息内嵌按钮」完全一致），
+          仅附在该按钮发送的这一条消息上；相册消息无法携带按钮，会在相册后补发一条带按钮的消息。
+        </p>
+      </div>
+      <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label="添加消息内嵌按钮" />
+    </div>
+  );
 }
 
 /**
@@ -384,6 +601,11 @@ export interface DesignerState {
   config: DesignerMenuConfig;
   selected: { path: string[]; buttonId: string } | null;
   storageKind: "cloudflare-r2" | "local";
+  /**
+   * v4.0.8 state.config.root 所在的菜单层级（主菜单根 = 1；「发送一条消息」附加的
+   * 内嵌按钮 = 所属按钮的下一级）。子菜单创建的层数上限按 baseDepth + 选中路径长度计算。
+   */
+  baseDepth?: number;
   /** TGAPI申请 机器人：true 时交互下拉前置 TGAPI 固定指令列表并提供指令消息槽位配置 */
   isTgApi: boolean;
   /**
@@ -421,6 +643,7 @@ export function NodeEditor({
   depth,
   state,
   isRoot,
+  hidePreviewButton = false,
 }: {
   node: MenuNode;
   levelName: React.ReactNode;
@@ -428,6 +651,8 @@ export function NodeEditor({
   depth: number;
   state: DesignerState;
   isRoot: boolean;
+  /** v4.0.8 附加内嵌按钮编辑器无仿真屏，隐藏「在仿真屏预览」按钮 */
+  hidePreviewButton?: boolean;
 }) {
   const { selected, actions } = state;
   return (
@@ -436,7 +661,7 @@ export function NodeEditor({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="flex items-center gap-1.5 text-sm font-semibold">{levelName}</p>
           <div className="flex items-center gap-2">
-            {!isRoot ? (
+            {!isRoot && !hidePreviewButton ? (
               <button
                 type="button"
                 onClick={() => actions.enterSubmenu(path[path.length - 1])}
@@ -568,6 +793,7 @@ export function NodeEditor({
                     depth={depth + 1}
                     state={state}
                     isRoot={false}
+                    hidePreviewButton={hidePreviewButton}
                   />
                 </div>
               ))}
@@ -619,9 +845,9 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
       <div className="flex items-center justify-between">
         <p className="text-sm font-semibold">
           按钮配置
-          {selected.path.length > 0 ? (
+          {(state.baseDepth ?? 1) + selected.path.length > 1 ? (
             <span className="ml-1 text-sm font-normal text-muted-foreground">
-              （位于第 {selected.path.length + 1} 层子菜单）
+              （位于第 {(state.baseDepth ?? 1) + selected.path.length} 层子菜单）
             </span>
           ) : null}
         </p>
@@ -634,12 +860,18 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
         </button>
       </div>
       <div className="grid gap-3 md:grid-cols-2">
-        <div className="space-y-1">
-          <label className="block text-sm font-medium">按钮名称</label>
-          <input
-            value={button.text}
-            onChange={(event) => update((draft) => void (draft.text = event.target.value))}
-            className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+        <div className="md:col-span-2">
+          <I18nTextField
+            idPrefix={`menu-button-text-${button.id}`}
+            label="按钮名称（中文 + 英文，可追加语言；其他语言未填写时用中文）"
+            rows={1}
+            value={makeI18nTextValue(button.text, { ...(button.textI18n ?? {}) })}
+            onChange={(next) =>
+              update((draft) => {
+                draft.text = next.zh;
+                draft.textI18n = Object.keys(next.i18n).length > 0 ? next.i18n : undefined;
+              })
+            }
           />
         </div>
         <div className="space-y-1">
@@ -721,19 +953,66 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
       </div>
 
       {action.type === "reply" ? (
-        <ContentEditor
-          value={
-            action.content ?? { type: "text", text: action.text ?? "", mediaUrl: "", items: [] }
-          }
-          onChange={(content) =>
-            update((draft) => {
-              draft.action.content = content;
-              draft.action.text = content.text;
-            })
-          }
-          mediaLabel="图片"
-          storageKind={state.storageKind}
-        />
+        <>
+          <ContentEditor
+            value={
+              action.content ?? { type: "text", text: action.text ?? "", mediaUrl: "", items: [] }
+            }
+            onChange={(content) =>
+              update((draft) => {
+                draft.action.content = content;
+                draft.action.text = content.text;
+              })
+            }
+            mediaLabel="图片"
+            storageKind={state.storageKind}
+          />
+          {/* v4.0.8 添加消息内嵌按钮：仅附在该按钮发送的这一条消息上，配置与「消息内嵌按钮」TAB 同一编辑器 */}
+          <InlineButtonsSwitch
+            checked={Boolean(action.inlineButtons)}
+            onCheckedChange={(checked) =>
+              update((draft) => {
+                if (checked) draft.action.inlineButtons = { rows: [] };
+                else delete draft.action.inlineButtons;
+              })
+            }
+          />
+          {action.inlineButtons ? (
+            <AttachedInlineButtonsEditor
+              state={state}
+              node={action.inlineButtons}
+              onChange={(next) =>
+                update((draft) => {
+                  draft.action.inlineButtons = next;
+                })
+              }
+              levelName={
+                <>
+                  消息内嵌按钮布局
+                  <span className="text-sm font-normal text-muted-foreground">
+                    （附在该条消息底部；每行最多 {MENU_MAX_BUTTONS_PER_ROW} 个按钮，与所属按钮合计最多{" "}
+                    {MENU_MAX_DEPTH} 层）
+                  </span>
+                </>
+              }
+            />
+          ) : null}
+        </>
+      ) : null}
+
+      {action.type === "support" ? (
+        <div className="rounded-md border border-primary/30 bg-primary/5 p-3 text-xs leading-relaxed text-foreground/80">
+          <p className="font-medium">💬 客服支持 / 用户反馈（工单）</p>
+          <p className="mt-1">
+            点击后机器人发送客服支持消息（附「提交工单」「我的工单」内嵌按钮）：用户发送一条消息即提交工单，
+            客服在管理后台「机器人 → 用户反馈」中回复，回复内容由机器人直接发送到该用户的私聊。
+            按钮名称可自定义（如「客服支持」「用户反馈」），消息标题跟随按钮名称。
+          </p>
+          <p className="mt-1 text-muted-foreground">
+            消息文案可配置：普通机器人在「📝 机器人默认文案」中的客服支持各项（默认即图示文案）；
+            TGAPI 申请机器人在「消息配置」中按中英文配置。
+          </p>
+        </div>
       ) : null}
 
       {action.type === "submenu" ? (
@@ -763,13 +1042,13 @@ function SelectedButtonPanel({ state }: { state: DesignerState }) {
             <span className="text-sm text-muted-foreground">该按钮还没有子菜单。</span>
             <button
               type="button"
-              disabled={selected.path.length + 1 >= MENU_MAX_DEPTH}
+              disabled={(state.baseDepth ?? 1) + selected.path.length >= MENU_MAX_DEPTH}
               onClick={() => actions.createSubmenu(selected.path, button.id)}
               className="inline-flex h-8 items-center gap-1 rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
               <Plus className="h-4 w-4" /> 创建子菜单（并实时预览）
             </button>
-            {selected.path.length + 1 >= MENU_MAX_DEPTH ? (
+            {(state.baseDepth ?? 1) + selected.path.length >= MENU_MAX_DEPTH ? (
               <span className="text-sm text-red-600">已达到最大层级（{MENU_MAX_DEPTH} 层）</span>
             ) : null}
           </div>

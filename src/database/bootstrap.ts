@@ -49,6 +49,9 @@ const PERMISSIONS: { code: string; name: string; description: string; sort: numb
   // v4.0.3：外部发布接口（Bearer apikey）凭据管理（super_admin 授予，operator 不默认）
   { code: "apikeys:view", name: "查看API Key", description: "浏览外部发布接口的调用凭据", sort: 27 },
   { code: "apikeys:manage", name: "管理API Key", description: "创建、停用与删除外部发布接口调用凭据", sort: 28 },
+  // v4.0.8：用户反馈（客服支持工单）查看与处理
+  { code: "feedback:view", name: "查看用户反馈", description: "浏览各机器人客服支持工单及往来记录", sort: 29 },
+  { code: "feedback:manage", name: "处理用户反馈", description: "回复、关闭与删除客服支持工单", sort: 30 },
 ];
 
 const OPERATOR_PERMISSION_CODES = [
@@ -64,6 +67,7 @@ const OPERATOR_PERMISSION_CODES = [
   "tgapi:view",
   "ads:view",
   "logs:view",
+  "feedback:view",
 ];
 
 const MENUS: {
@@ -90,6 +94,8 @@ const MENUS: {
       { title: "开发者账号", path: "/admin/developer-accounts", icon: "☎️", sort: 4, permission: "devaccounts:view" },
       { title: "TGAPI申请", path: "/admin/tgapi", icon: "🔑", sort: 5, permission: "tgapi:view" },
       { title: "广告配置", path: "/admin/ads", icon: "📣", sort: 6, permission: "ads:view" },
+      // v4.0.8：用户反馈（各机器人「客服支持 / 用户反馈」交互提交的工单，客服在此回复）
+      { title: "用户反馈", path: "/admin/feedback", icon: "💬", sort: 7, permission: "feedback:view" },
     ],
   },
   { title: "验证方式", path: "/admin/verification-methods", icon: "🔐", sort: 5, permission: "methods:view" },
@@ -545,8 +551,58 @@ async function ensureMigrations(): Promise<void> {
   await executeRun(
     `CREATE INDEX IF NOT EXISTS "idx_ad_publish_logs_campaign" ON "ad_publish_logs"("campaign_id", "published_at" DESC)`,
   );
+  // v4.0.8 用户反馈（客服支持工单）：工单主表 + 往来记录，与 ensureFeedbackTables（惰性建表）
+  // 及 prisma/schema.sql、sql-upgrade-v4.0.9.sql 同一 DDL（v4.0.9 增加接收机器人名称与手机号列）
+  await executeRun(`CREATE TABLE IF NOT EXISTS "feedback_tickets" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "bot_id" INTEGER NOT NULL,
+    "user_id" BIGINT NOT NULL,
+    "chat_id" BIGINT NOT NULL,
+    "username" TEXT,
+    "first_name" TEXT,
+    "bot_name" TEXT,
+    "phone" TEXT,
+    "content_type" TEXT NOT NULL DEFAULT 'text',
+    "text" TEXT,
+    "file_id" TEXT,
+    "message_id" INTEGER,
+    "status" TEXT NOT NULL DEFAULT 'open',
+    "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+  // v4.0.9 既有库补列：接收机器人名称与用户手机号（与 sql-upgrade-v4.0.9.sql 同一 DDL）
+  const feedbackTicketCols = await queryAll<{ name: string }>(`PRAGMA table_info(feedback_tickets)`);
+  const feedbackTicketColNames = new Set(feedbackTicketCols.map((col) => col.name));
+  if (!feedbackTicketColNames.has("bot_name")) {
+    await executeRun(`ALTER TABLE "feedback_tickets" ADD COLUMN "bot_name" TEXT`);
+  }
+  if (!feedbackTicketColNames.has("phone")) {
+    await executeRun(`ALTER TABLE "feedback_tickets" ADD COLUMN "phone" TEXT`);
+  }
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_feedback_tickets_bot_status" ON "feedback_tickets"("bot_id", "status", "id" DESC)`,
+  );
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_feedback_tickets_user" ON "feedback_tickets"("bot_id", "user_id", "id" DESC)`,
+  );
+  await executeRun(`CREATE TABLE IF NOT EXISTS "feedback_replies" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "ticket_id" INTEGER NOT NULL,
+    "from_admin" INTEGER NOT NULL DEFAULT 1,
+    "admin_id" INTEGER,
+    "admin_username" TEXT,
+    "content_type" TEXT NOT NULL DEFAULT 'text',
+    "text" TEXT NOT NULL DEFAULT '',
+    "file_id" TEXT,
+    "message_id" INTEGER,
+    "delivery_error" TEXT,
+    "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await executeRun(
+    `CREATE INDEX IF NOT EXISTS "idx_feedback_replies_ticket" ON "feedback_replies"("ticket_id", "id")`,
+  );
   console.log(
-    "Migrations ensured: bots, developer_accounts, group_bot_admins, bot_commands, privacy_mode, require_approval, xianyu_products, xianyu_delivery_logs, verify_codes, ai_providers, ai_usage_logs, bot_sessions, invite_links, chat_messages, tgapi_unlocks, tgapi_bot_users, ad_campaigns, ad_publish_logs",
+    "Migrations ensured: bots, developer_accounts, group_bot_admins, bot_commands, privacy_mode, require_approval, xianyu_products, xianyu_delivery_logs, verify_codes, ai_providers, ai_usage_logs, bot_sessions, invite_links, chat_messages, tgapi_unlocks, tgapi_bot_users, ad_campaigns, ad_publish_logs, feedback_tickets, feedback_replies",
   );
   // v4.0.2：旧结构 ad_campaigns（v4.0.0/4.0.1）在 ensureAdTables 列探测中数据保留重建
   const { ensureAdTables } = await import("@/database/operations");
@@ -683,7 +739,7 @@ const TGAPI_CUSTOM_COMMANDS: { name: string; description: string; intro: string;
     name: "support",
     description: "联系客服支持",
     intro:
-      "如在使用中遇到问题（解锁、申请流程、API 获取失败等），请联系本机器人的管理员获取支持。",
+      "提交工单：发送本指令后机器人发送客服支持消息，点击「提交工单」并发送一条消息即可提交，客服团队会直接在机器人的私聊中回复您。",
     sort: 3,
   },
 ];

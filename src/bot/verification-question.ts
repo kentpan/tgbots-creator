@@ -3,6 +3,7 @@ import { InlineKeyboard } from "grammy";
 import type { BotContext } from "./context";
 import { processCodeAnswer } from "./handlers/code-input";
 import { getLatestVerificationContext } from "@/database/operations";
+import { botText } from "./handlers/i18n";
 
 /**
  * 加群验证的无状态问题（stateless-question）。
@@ -70,7 +71,7 @@ export const codeQuestion = new StatelessQuestion<BotContext>(
         latest.session.captchaCompleted ||
         latest.joinRequest.status === "approved"
       ) {
-        await replyWithGroupAutoCleanup(ctx, "✅ 你已完成验证，无需重复验证。");
+        await replyWithGroupAutoCleanup(ctx, botText(ctx, "code_already_verified"));
         return;
       }
       if (latest.joinRequest.chatId !== 0n) {
@@ -83,16 +84,16 @@ export const codeQuestion = new StatelessQuestion<BotContext>(
         );
         await replyWithGroupAutoCleanup(
           ctx,
-          "❌ 本次验证已失效，请点击下方按钮重新申请加群。",
+          botText(ctx, "code_reapply_message"),
           {
             reply_markup: new InlineKeyboard().url(
-              "🔄 申请加群",
+              botText(ctx, "join_reapply_button"),
               invite.invite_link,
             ),
           },
         );
       } else {
-        await replyWithGroupAutoCleanup(ctx, "❌ 本次验证已失效，请重新申请加群。");
+        await replyWithGroupAutoCleanup(ctx, botText(ctx, "code_stale_reapply_plain"));
       }
       console.log(
         `Stale verification prompt reply from user ${ctx.from.id}: ` +

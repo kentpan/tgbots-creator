@@ -63,24 +63,23 @@ function buildTgApiConfig(formData: FormData, previousTgapi?: Record<string, unk
     redirect(tgapiPath({ error: "method-required" }));
   }
 
-  // 按语言文案覆盖：表单字段 text_<lang>_<key>。v2.1.11 表单预填内置默认值，
-  // 保存时与内置默认逐字相同的值不落库（等价于「使用内置文案」）—— 避免默认值
-  // 被固化进 bots.config（v2.1.10 已专门迁移过此类固化垃圾数据）；
-  // 管理员真正修改过的文案照常保存为覆盖。
-  const buildLangTexts = (lang: "zh" | "en"): Partial<TgApiBotTexts> | undefined => {
-    const builtin = lang === "zh" ? TGAPI_TEXTS_ZH : TGAPI_TEXTS_EN;
-    const collected: Partial<TgApiBotTexts> = {};
-    for (const field of TGAPI_TEXT_FIELD_KEYS) {
-      // 浏览器 textarea 会把换行规范为 \r\n，内置默认值使用 \n —— 比较与落库前统一归一化
-      const value = String(formData.get(`text_${lang}_${field.name}`) ?? "")
-        .replace(/\r\n/g, "\n")
-        .trim();
-      if (value && value !== builtin[field.name]) collected[field.name] = value;
-    }
-    return Object.keys(collected).length > 0 ? collected : undefined;
-  };
-  const zhTexts = buildLangTexts("zh");
-  const enTexts = buildLangTexts("en");
+  // 按语言文案覆盖：表单字段 text_<lang>_<key>（v4.0.9 中文/英文之外可追加语言）。
+  // v2.1.11 表单预填内置默认值，保存时与内置默认逐字相同的值不落库（等价于「使用内置
+  // 文案」）—— 避免默认值被固化进 bots.config（v2.1.10 已专门迁移过此类固化垃圾数据）；
+  // 管理员真正修改过的文案照常保存为覆盖。v4.0.9：显式清空的字段保存为空串（= 不发送）。
+  const fieldNames = new Set<string>(TGAPI_TEXT_FIELD_KEYS.map((field) => field.name));
+  const langTexts: Record<string, Partial<TgApiBotTexts>> = {};
+  for (const [name, raw] of formData.entries()) {
+    const match = /^text_([a-z]{2}(?:-[a-z]{2,4})?)_(.+)$/.exec(name);
+    if (!match || !fieldNames.has(match[2]) || typeof raw !== "string") continue;
+    const lang = match[1];
+    const key = match[2] as keyof TgApiBotTexts;
+    // 浏览器表单会把换行规范为 \r\n，内置默认值使用 \n —— 比较与落库前统一归一化
+    const value = raw.replace(/\r\n?/g, "\n").trim();
+    const builtin = lang === "zh" ? TGAPI_TEXTS_ZH[key] : lang === "en" ? TGAPI_TEXTS_EN[key] : undefined;
+    if (builtin !== undefined ? value === builtin : value === "") continue;
+    (langTexts[lang] ??= {})[key] = value;
+  }
 
   // v2.2.6 生效模式（checkbox 单选）：inline=消息内嵌按钮 / keyboard=自定义键盘。
   // 保存并部署后才对运行实例生效；缺省（未提交）时按旧数据推断（旧语义兼容）。
@@ -110,10 +109,7 @@ function buildTgApiConfig(formData: FormData, previousTgapi?: Record<string, unk
       String(formData.get("app_description") ?? "").trim() || "My Telegram App",
     // footer 留空 = 结果消息不附加任何署名
     footerText: String(formData.get("footer_text") ?? "").trim(),
-    texts: {
-      ...(zhTexts ? { zh: zhTexts } : {}),
-      ...(enTexts ? { en: enTexts } : {}),
-    },
+    texts: langTexts,
   };
 }
 

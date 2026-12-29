@@ -18,7 +18,7 @@ import {
 import {
   renderTgApiTextTemplate,
   resolveTgApiTexts,
-  TGAPI_SYSTEM_TEXTS,
+  resolveTgApiSystemTexts,
   type TgApiBotConfig,
   type TgApiLang,
 } from "@/services/tgapi-config";
@@ -176,7 +176,7 @@ export function TgApiKeyboardFlowSim({
     }
     return id;
   };
-  const sys = (): (typeof TGAPI_SYSTEM_TEXTS)[TgApiLang] => TGAPI_SYSTEM_TEXTS[lang];
+  const sys = () => resolveTgApiSystemTexts(cfg, lang);
   const texts = () => resolveTgApiTexts(cfg, lang);
 
   /** 按钮「清除上一条消息」（clearPreviousMessage）：删除上一条机器人消息（对应真实端 deleteMessage） */
@@ -418,7 +418,7 @@ export function TgApiKeyboardFlowSim({
         return;
       }
       setLang(target);
-      append("bot", TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
+      append("bot", resolveTgApiSystemTexts(cfg, target).languageHelp(target));
       return;
     }
     if (func === "help") {

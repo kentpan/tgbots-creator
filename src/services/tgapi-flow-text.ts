@@ -11,6 +11,7 @@
 
 import type { MessageEntity } from "grammy/types";
 import type { TgAppInfo } from "@/services/my-telegram-org";
+import { renderMenuTemplate } from "@/services/menu-config";
 import { htmlEscape } from "@/utils/html";
 
 /**
@@ -112,30 +113,44 @@ export function extractPhoneNumber(
   return normalizeApplyPhone(messageText);
 }
 
+/** 申请结果模板变量（{{phone}}/{{api_id}}/{{api_hash}}；值先做 HTML 转义再渲染） */
+function appResultVars(phone: string, info: TgAppInfo): Record<string, string> {
+  return {
+    phone: htmlEscape(phone),
+    api_id: htmlEscape(info.appId),
+    api_hash: htmlEscape(info.apiHash),
+  };
+}
+
 /**
  * 申请成功的唯一返回格式（v3.0.7：按需求收敛为四行，不再附加 MTProto/免责声明/footer）。
- * 仍走 HTML parse_mode，仅做转义，视觉上就是纯文本四行。
+ * v4.0.9：首行与字段标签来自可配置模板 appResult（{{phone}}/{{api_id}}/{{api_hash}}）；
+ * 未传模板时使用内置中文四行（管理端仿真屏预览用）。仍走 HTML parse_mode，仅做转义。
  */
-export function buildAppResultHTML(phone: string, info: TgAppInfo): string {
+export function buildAppResultHTML(phone: string, info: TgAppInfo, template?: string): string {
+  const vars = appResultVars(phone, info);
+  if (template?.trim()) return renderMenuTemplate(template, vars);
   return [
     "🎉 API 创建成功！",
-    `📞 号码：${htmlEscape(phone)}`,
-    `🆔 api_id：${htmlEscape(info.appId)}`,
-    `🔑 api_hash：${htmlEscape(info.apiHash)}`,
+    `📞 号码：${vars.phone}`,
+    `🆔 api_id：${vars.api_id}`,
+    `🔑 api_hash：${vars.api_hash}`,
   ].join("\n");
 }
 
 /**
  * 该号码此前已申请过 API 的返回格式（凭据全部明文展示，不脱敏）。
  * 触发场景：my.telegram.org 抓取直接命中现有 APP（未走创建），或代理 send-code
- * 返回 already_applied。与 buildAppResultHTML 同构，仅首行标识不同。
+ * 返回 already_applied。与 buildAppResultHTML 同构，仅首行标识不同（模板 appAlreadyApplied）。
  */
-export function buildAlreadyAppliedHTML(phone: string, info: TgAppInfo): string {
+export function buildAlreadyAppliedHTML(phone: string, info: TgAppInfo, template?: string): string {
+  const vars = appResultVars(phone, info);
+  if (template?.trim()) return renderMenuTemplate(template, vars);
   return [
     "⚠️ 该号码已申请过API",
-    `📞 号码：${htmlEscape(phone)}`,
-    `🆔 api_id：${htmlEscape(info.appId)}`,
-    `🔑 api_hash：${htmlEscape(info.apiHash)}`,
+    `📞 号码：${vars.phone}`,
+    `🆔 api_id：${vars.api_id}`,
+    `🔑 api_hash：${vars.api_hash}`,
   ].join("\n");
 }
 

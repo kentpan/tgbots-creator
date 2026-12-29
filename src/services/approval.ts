@@ -11,7 +11,16 @@ import {
 } from "@/database/operations";
 import { escapeMarkdownV2 } from "@/utils/markdown";
 import { htmlEscape, userMentionHTML } from "@/utils/html";
-import { BOT_TEXT_DEFAULTS, renderBotTextVars, type BotTextVars } from "./bot-messages";
+import {
+  BOT_DEFAULT_LOCALE,
+  createBotTextResolver,
+  parseBotTexts,
+  parseBotTextsI18n,
+  renderBotTextVars,
+  type BotTextResolver,
+  type BotTextSource,
+  type BotTextVars,
+} from "./bot-messages";
 import { resolveJoinVerifyChannel } from "@/services/join-verify";
 
 const TELEGRAM_ERRORS: Record<string, string> = {
@@ -196,17 +205,17 @@ export async function notifyVerificationExpired(
   /** v2.0.5 群内验证模式：用户在群内已被批准入群，超时动作是「移出群组」而非「拒绝申请」 */
   groupChannel = false,
   /** v2.0.7：成员是否已被移出群组（直连用户开关关闭时为 false，保留在群内） */
-  options?: { kicked?: boolean },
+  options?: { kicked?: boolean; t?: BotTextResolver },
 ): Promise<void> {
   const bot = await resolveBotForChat("verificationExpiredNotice", chatId, userId);
   const kicked = options?.kicked ?? true;
+  // v4.0.9：文案按用户语言解析；超时清理任务没有更新上下文时按默认语言（中文）
+  const t = options?.t ?? (await loadApprovalTextContext(chatId)).resolver();
 
   // 直连用户未被移出（kick_direct_joins 关闭）：仅告知验证失效，无按钮
   if (!kicked && requestType === "direct") {
-    await bot.api.sendMessage(
-      Number(userId),
-      "⏰ 验证超时：超时未完成验证，本次验证已失效。你仍保留在群组中，无需重新申请。",
-    );
+    const stayText = t("join_timeout_stay");
+    if (stayText.trim()) await bot.api.sendMessage(Number(userId), stayText);
     console.log(
       `Verification timeout notice sent to user ${userId} for chat ${chatId} (stayed in group, no button)`,
     );
@@ -217,19 +226,22 @@ export async function notifyVerificationExpired(
     creates_join_request: true,
     name: "TGuard 加群验证",
   });
-  const actionText = groupChannel
-    ? groupActionOk
-      ? "你已被移出群组"
-      : "你的入群资格已失效"
-    : requestType === "direct"
+  const actionKey =
+    requestType === "direct"
       ? groupActionOk
-        ? "你已被移出群组"
-        : "你的入群资格已失效"
-      : groupActionOk
-        ? "你的加群申请已被拒绝"
-        : "你的入群申请已失效";
-  await bot.api.sendMessage(Number(userId), `⏰ 验证超时：超时未完成验证，${actionText}。\n请点击下方按钮重新申请加群。`, {
-    reply_markup: new InlineKeyboard().url("🔄 申请加群", invite.invite_link),
+        ? "join_timeout_kicked"
+        : "join_timeout_qualification_expired"
+      : groupChannel
+        ? groupActionOk
+          ? "join_timeout_kicked"
+          : "join_timeout_qualification_expired"
+        : groupActionOk
+          ? "join_timeout_request_rejected"
+          : "join_timeout_request_expired";
+  const timeoutText = t("join_timeout_message", { action: t(actionKey) });
+  const buttonLabel = t("join_reapply_button");
+  await bot.api.sendMessage(Number(userId), timeoutText.trim() ? timeoutText : "\u200b", {
+    reply_markup: new InlineKeyboard().url(buttonLabel, invite.invite_link),
   });
   console.log(`Verification timeout notice sent to user ${userId} for chat ${chatId}`);
 }
@@ -273,18 +285,25 @@ async function resolveGroupJumpUrl(bot: Bot, chatId: bigint): Promise<string | n
   }
 }
 
-/** v3.0.3 文案变量/配置取值：群标题 + 受理机器人名称/用户名 + bots.config.texts（审批链路低频事件，点查成本可忽略） */
+/**
+ * v3.0.3 文案变量/配置取值：群标题 + 受理机器人名称/用户名 + bots.config.texts / textsI18n
+ *（审批链路低频事件，点查成本可忽略）。
+ * v4.0.9：resolver(locale) 按指定语言创建文案解析函数（缺省 = 默认语言中文）。
+ */
 async function loadApprovalTextContext(chatId: bigint): Promise<{
   vars: BotTextVars;
   texts: Record<string, string>;
+  source: BotTextSource;
+  resolver: (locale?: string) => BotTextResolver;
 }> {
   const vars: BotTextVars = {};
-  let texts: Record<string, string> = {};
+  const source: BotTextSource = { texts: {}, textsI18n: {} };
   try {
     const settings = await getGroupSettings(chatId);
     vars.chatTitle = settings?.chatTitle ?? null;
-  } catch {
-    /* 群标题缺失 = {{chat_title}} 保留占位 */
+  } catch (error) {
+    // 群标题缺失 = {{chat_title}} 保留占位
+    console.warn(`[approval] load group settings failed for chat ${String(chatId)}:`, error);
   }
   try {
     const binding = await getActiveBotForChat(chatId);
@@ -295,21 +314,30 @@ async function loadApprovalTextContext(chatId: bigint): Promise<{
         vars.botName = botRow.name;
         vars.botUsername = botRow.username ?? null;
         try {
-          const parsed = JSON.parse(botRow.config || "{}") as { texts?: Record<string, unknown> };
-          if (parsed.texts && typeof parsed.texts === "object" && !Array.isArray(parsed.texts)) {
-            for (const [key, value] of Object.entries(parsed.texts as Record<string, unknown>)) {
-              if (typeof value === "string") texts[key] = value;
-            }
-          }
-        } catch {
-          /* 坏配置按未配置处理 */
+          const parsed = JSON.parse(botRow.config || "{}") as { texts?: unknown; textsI18n?: unknown };
+          source.texts = parseBotTexts(parsed.texts);
+          source.textsI18n = parseBotTextsI18n(parsed.textsI18n);
+        } catch (error) {
+          // 坏配置按未配置处理
+          console.warn(`[approval] bot #${String(binding.botId)} config JSON parse failed:`, error);
         }
       }
     }
-  } catch {
-    /* 机器人信息缺失 = {{bot_name}}/{{bot_username}} 保留占位 */
+  } catch (error) {
+    // 机器人信息缺失 = {{bot_name}}/{{bot_username}} 保留占位
+    console.warn(`[approval] load bot binding failed for chat ${String(chatId)}:`, error);
   }
-  return { vars, texts };
+  const baseVars = {
+    bot_name: vars.botName ?? "",
+    bot_username: vars.botUsername ? `@${vars.botUsername}` : "",
+    chat_title: vars.chatTitle ?? "",
+  };
+  return {
+    vars,
+    texts: source.texts,
+    source,
+    resolver: (locale = BOT_DEFAULT_LOCALE) => createBotTextResolver(source, locale, baseVars),
+  };
 }
 
 async function sendWelcomeMessage(
@@ -317,21 +345,23 @@ async function sendWelcomeMessage(
   chatId: bigint,
   userId: bigint,
   recipientChatId: number = Number(userId),
+  /** v4.0.9 i18n：按用户语言解析文案；未传时按默认语言（中文） */
+  t?: BotTextResolver,
 ): Promise<void> {
   try {
     // v3.0.3：祝贺文案走文案配置中心（bots.config.texts.dm_join_success），支持
     // {{bot_name}}/{{bot_username}}/{{chat_title}} 变量；置空 = 不发送（按钮随之不发）。
-    const { vars, texts } = await loadApprovalTextContext(chatId);
+    const context = await loadApprovalTextContext(chatId);
+    const { vars } = context;
     const chatInfo = await bot.api.getChat(Number(chatId));
     if (vars.chatTitle === undefined) {
       vars.chatTitle = "title" in chatInfo && chatInfo.title ? chatInfo.title : null;
     } else if ("title" in chatInfo && chatInfo.title) {
       vars.chatTitle = chatInfo.title;
     }
-    const text = renderBotTextVars(
-      texts.dm_join_success ?? BOT_TEXT_DEFAULTS.dm_join_success ?? "",
-      vars,
-    ).trim();
+    // 群标题以实时读取为准（原文案变量语义不变）
+    const resolve = t ?? context.resolver();
+    const text = renderBotTextVars(resolve("dm_join_success"), { chatTitle: vars.chatTitle }).trim();
     if (!text) return;
     // v2.1.5：附「🚀 前往群组」按钮 —— 验证通过后用户无需翻找群组，一键直达
     const jumpUrl = await resolveGroupJumpUrl(bot, chatId);
@@ -340,7 +370,7 @@ async function sendWelcomeMessage(
       text,
       {
         ...(jumpUrl
-          ? { reply_markup: new InlineKeyboard().url("🚀 前往群组", jumpUrl) }
+          ? { reply_markup: new InlineKeyboard().url(resolve("join_go_to_group_button"), jumpUrl) }
           : {}),
       },
     );
@@ -353,6 +383,8 @@ export async function autoApproveUser(
   verificationToken: string,
   eventApi?: Api,
   notificationChatId?: number,
+  /** v4.0.9 i18n：按用户语言解析欢迎文案 */
+  t?: BotTextResolver,
 ): Promise<ApprovalResult> {
   try {
     const joinRequest = await getJoinRequestByToken(verificationToken);
@@ -412,6 +444,7 @@ export async function autoApproveUser(
         joinRequest.chatId,
         joinRequest.userId,
         notificationChatId ?? Number(joinRequest.userId),
+        t,
       );
     }
 
@@ -429,6 +462,8 @@ export async function autoApproveUser(
 export async function completeDirectJoinVerification(
   verificationToken: string,
   eventApi?: Api,
+  /** v4.0.9 i18n：按用户语言解析欢迎文案 */
+  t?: BotTextResolver,
 ): Promise<ApprovalResult> {
   try {
     const joinRequest = await getJoinRequestByToken(verificationToken);
@@ -459,7 +494,7 @@ export async function completeDirectJoinVerification(
     );
 
     if (bot) {
-      await sendWelcomeMessage(bot, joinRequest.chatId, joinRequest.userId);
+      await sendWelcomeMessage(bot, joinRequest.chatId, joinRequest.userId, undefined, t);
     }
 
     return new ApprovalResult(true);
@@ -666,16 +701,15 @@ export async function sendGroupWelcome(
 export async function sendGroupTimeoutNotice(
   chatId: bigint,
   userId: bigint,
-  options?: { kicked?: boolean },
+  options?: { kicked?: boolean; t?: BotTextResolver },
   eventApi?: Api,
 ): Promise<boolean> {
   try {
     const bot = await resolveBotForChat("sendGroupTimeoutNotice", chatId, userId, eventApi);
-    const mention = userMentionHTML({ id: Number(userId), first_name: "该成员" });
-    const text =
-      options?.kicked === false
-        ? `⏰ ${mention} 未在规定时间内完成验证，本次验证已失效（成员资格保留）。`
-        : `⏰ ${mention} 未在规定时间内完成验证，已被移出群组。可重新申请加群。`;
+    const t = options?.t ?? (await loadApprovalTextContext(chatId)).resolver();
+    const mention = userMentionHTML({ id: Number(userId), first_name: t("join_member_fallback_name") });
+    const text = t(options?.kicked === false ? "join_group_timeout_stay" : "join_group_timeout_kicked", { mention });
+    if (!text.trim()) return false;
     return await sendGroupNoticeHTML(bot, chatId, text);
   } catch (error) {
     console.warn(`Failed to send group timeout notice (chat ${chatId}):`, error);
@@ -699,6 +733,8 @@ export async function sendGroupTimeoutNotice(
 export async function completeGroupVerification(
   verificationToken: string,
   eventApi?: Api,
+  /** v4.0.9 i18n：按用户语言解析默认成功文案；未传时按默认语言（中文） */
+  t?: BotTextResolver,
 ): Promise<ApprovalResult> {
   try {
     const joinRequest = await getJoinRequestByToken(verificationToken);
@@ -795,7 +831,7 @@ export async function completeGroupVerification(
 
     // 群内欢迎（mention + 可配置成功文案）；v3.0.2：文案显式置空 = 不发送
     const settings = await getGroupSettings(joinRequest.chatId);
-    const welcomeText = settings?.successText ?? "✅ 验证成功，欢迎加入！";
+    const welcomeText = settings?.successText ?? (t ?? (await loadApprovalTextContext(joinRequest.chatId)).resolver())("code_success_default");
     if (welcomeText.trim()) {
       await sendGroupWelcome(
         joinRequest.chatId,

@@ -6,7 +6,7 @@ import {
   verifyCodeExternally,
 } from "@/services/external-verify";
 import type { MenuVerifyConfig } from "@/services/menu-config";
-import { DEFAULT_GROUP_PROMPT_TEXT } from "@/services/bot-messages";
+import { botText, replyText } from "./i18n";
 import { htmlEscape, userMentionHTML } from "@/utils/html";
 
 /**
@@ -36,14 +36,6 @@ const MENU_VERIFY_QUESTION_ID = "tgmenuverify";
 
 /** 输错验证码的最大尝试次数（与群组验证默认最大尝试次数一致） */
 const MENU_VERIFY_MAX_ATTEMPTS = 3;
-
-/** 输入提示默认文案（v2.1.14：点击按钮后先发送，引导去输入框输入；配置留空时使用） */
-const DEFAULT_INPUT_HINT_TEXT = "✍🏻 请在下方的输入框进行输入:";
-
-/** 其余默认文案（按钮配置留空时使用；与图2 外部API 验证文案同款语义） */
-const DEFAULT_PROMPT_TEXT = DEFAULT_GROUP_PROMPT_TEXT;
-const DEFAULT_SUCCESS_TEXT = "✅ 验证成功！";
-const DEFAULT_FAIL_TEXT = "❌ 验证失败";
 
 /** 菜单验证会话状态（挂 session；点击按钮时写入，核验出结果后清除） */
 export interface MenuVerifySessionState {
@@ -95,7 +87,7 @@ export async function startMenuVerifyFlow(ctx: BotContext, verify: MenuVerifyCon
     ? await getVerificationMethod(BigInt(methodId))
     : null;
   if (!method || !method.enabled) {
-    await ctx.reply("⚠️ 该验证暂不可用，请稍后重试。");
+    await replyText(ctx, "mv_unavailable");
     return;
   }
   const apiConfig = parseCodeApiConfig(method.config);
@@ -103,19 +95,19 @@ export async function startMenuVerifyFlow(ctx: BotContext, verify: MenuVerifyCon
     console.error(
       `Menu verify button: method ${method.id} (${method.name}) has invalid code API config`,
     );
-    await ctx.reply("⚠️ 该验证暂不可用，请稍后重试。");
+    await replyText(ctx, "mv_unavailable");
     return;
   }
 
-  const inputHint = verify.input_hint_text?.trim() || DEFAULT_INPUT_HINT_TEXT;
-  const prompt = verify.prompt_text?.trim() || DEFAULT_PROMPT_TEXT;
+  const inputHint = verify.input_hint_text?.trim() || botText(ctx, "mv_input_hint_default");
+  const prompt = verify.prompt_text?.trim() || botText(ctx, "group_prompt_default");
   const inGroup = Boolean(ctx.chat && ctx.chat.type !== "private");
 
   // v3.0.4 使用私聊回复：群内点击 → 私聊发送验证提示，用户在私聊回复验证码
   if (inGroup && verify.private_reply === true) {
     const key = privateVerifyKeyFor(ctx, from.id);
     if (!key) {
-      await ctx.reply("⚠️ 验证会话初始化失败，请稍后重试。");
+      await replyText(ctx, "mv_init_failed");
       return;
     }
     privateMenuVerifyMap.set(key, {
@@ -127,26 +119,33 @@ export async function startMenuVerifyFlow(ctx: BotContext, verify: MenuVerifyCon
     });
     const dmText =
       `${htmlEscape(inputHint)}\n\n${htmlEscape(prompt)}\n\n` +
-      "🔒 私聊对话中回复验证码，群内其他成员不可见。" +
+      botText(ctx, "mv_dm_notice") +
       menuVerifyQuestion.messageSuffixHTML();
     try {
       await ctx.api.sendMessage(from.id, dmText, {
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
-        reply_markup: { force_reply: true, input_field_placeholder: "输入验证码" },
+        reply_markup: { force_reply: true, input_field_placeholder: botText(ctx, "mv_dm_placeholder") },
       });
     } catch (error) {
       privateMenuVerifyMap.delete(key);
       console.warn(
         `Menu verify private prompt failed: user ${from.id} — ${error instanceof Error ? error.message : error}`,
       );
-      await ctx.reply(
-        "⚠️ 无法向你发送私聊消息：请先私聊本机器人发送任意一句话（如 /start），再回来点击按钮。",
-      );
+      await replyText(ctx, "mv_dm_unavailable");
       return;
     }
-    await ctx.reply(
-      `${userMentionHTML({ id: from.id, username: from.username, first_name: from.first_name, last_name: from.last_name })} 已发送验证提示到你的私聊，请在私聊中回复验证码完成验证。`,
+    await replyText(
+      ctx,
+      "mv_dm_sent_group",
+      {
+        mention: userMentionHTML({
+          id: from.id,
+          username: from.username,
+          first_name: from.first_name,
+          last_name: from.last_name,
+        }),
+      },
       { parse_mode: "HTML" },
     );
     console.log(
@@ -168,7 +167,8 @@ export async function startMenuVerifyFlow(ctx: BotContext, verify: MenuVerifyCon
   };
   // v2.1.14：需要用户在输入框输入的交互，点击后默认先发一条输入提示
   //（文案可在按钮配置中自定义；配置留空回落默认，永不发送空消息）
-  await ctx.reply(inputHint);
+  // v4.0.9：按钮未配置引导语且默认引导语被置空 = 不发送空消息
+  if (inputHint.trim()) await ctx.reply(inputHint);
   await menuVerifyQuestion.replyWithHTML(ctx, htmlEscape(prompt));
   console.log(
     `Menu verify flow started: user ${from.id} method ${method.id} (${method.name}) chat ${ctx.chat?.id ?? "?"}` +
@@ -189,7 +189,7 @@ async function handleMenuVerifyAnswer(ctx: BotContext, code: string): Promise<vo
 
   // v3.0.4 锁定用户回复：仅发起者本人的回复有效（其他成员回复不消耗次数）
   if (state?.lockUser && state.initiatorId !== undefined && from.id !== state.initiatorId) {
-    await ctx.reply("🔒 该验证由其他用户发起，只有发起者回复验证码才有效。");
+    await replyText(ctx, "mv_locked_other");
     return;
   }
 
@@ -224,7 +224,7 @@ async function handleMenuVerifyAnswer(ctx: BotContext, code: string): Promise<vo
     : state;
   if (!activeState) {
     // 回复的是历史验证提示消息，但会话状态已丢失（重启/已结束）→ 明确引导重新发起
-    await ctx.reply("⚠️ 验证会话已过期，请重新点击菜单中的验证按钮发起验证。");
+    await replyText(ctx, "mv_expired");
     return;
   }
   const persistAttempts = (attempts: number): void => {
@@ -248,13 +248,13 @@ async function handleMenuVerifyAnswer(ctx: BotContext, code: string): Promise<vo
     : null;
   if (!method || !method.enabled) {
     clearState();
-    await ctx.reply("⚠️ 该验证已失效，请重新点击按钮发起验证。");
+    await replyText(ctx, "mv_method_gone");
     return;
   }
   const apiConfig = parseCodeApiConfig(method.config);
   if (!apiConfig) {
     clearState();
-    await ctx.reply("⚠️ 该验证暂不可用，请稍后重试。");
+    await replyText(ctx, "mv_unavailable");
     return;
   }
   const result = await verifyCodeExternally(
@@ -262,13 +262,13 @@ async function handleMenuVerifyAnswer(ctx: BotContext, code: string): Promise<vo
     { userId: BigInt(from.id), username: from.username ?? null, code },
     {
       onNetworkRetry: async () => {
-        await ctx.reply("🌐 网络波动，正在重试...");
+        await replyText(ctx, "code_network_retry");
       },
     },
   );
   if (result.ok) {
     clearState();
-    await ctx.reply(activeState.successText || DEFAULT_SUCCESS_TEXT);
+    await ctx.reply(activeState.successText || botText(ctx, "mv_success_default"));
     console.log(
       `Menu verify passed: user ${from.id} method ${method.id} (${method.name}) chat ${ctx.chat?.id ?? "?"}`,
     );
@@ -276,26 +276,26 @@ async function handleMenuVerifyAnswer(ctx: BotContext, code: string): Promise<vo
   }
   if (result.networkError) {
     // 与群组验证同口径：网络故障不计入尝试次数，会话保留，回复原提示消息即可重试
-    await ctx.reply(
-      `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n请回复上方验证提示消息重新输入验证码。`,
-    );
+    await replyText(ctx, "mv_network_error", { message: result.message, detail: result.detail ?? "" });
     return;
   }
   const attempts = activeState.attempts + 1;
   if (attempts >= MENU_VERIFY_MAX_ATTEMPTS) {
     clearState();
-    await ctx.reply(
-      `${activeState.failText || `❌ ${result.message}`}\n\n验证尝试次数已达上限（${MENU_VERIFY_MAX_ATTEMPTS} 次），请重新点击菜单中的验证按钮发起验证。`,
-    );
+    await replyText(ctx, "mv_exhausted", {
+      fail: activeState.failText || botText(ctx, "mv_fail_default", { message: result.message }),
+      limit: MENU_VERIFY_MAX_ATTEMPTS,
+    });
     console.log(
       `Menu verify exhausted: user ${from.id} method ${method.id} attempts=${attempts}`,
     );
     return;
   }
   persistAttempts(attempts);
-  await ctx.reply(
-    `${activeState.failText || `❌ ${result.message}`}\n\n请回复上方验证提示消息重新输入验证码（剩余 ${MENU_VERIFY_MAX_ATTEMPTS - attempts} 次）。`,
-  );
+  await replyText(ctx, "mv_retry", {
+    fail: activeState.failText || botText(ctx, "mv_fail_default", { message: result.message }),
+    remaining: MENU_VERIFY_MAX_ATTEMPTS - attempts,
+  });
 }
 
 /** 菜单验证无状态问题（每个机器人实例安装 middleware，见 multi-runtime createMenuBot） */

@@ -15,7 +15,13 @@ import {
   type VerificationSessionRow,
 } from "@/database/operations";
 import { parseCodeApiConfig, verifyCodeExternally } from "./external-verify";
-import { BOT_TEXT_DEFAULTS, renderBotTextVars, type BotTextVars } from "./bot-messages";
+import {
+  BOT_DEFAULT_LOCALE,
+  createBotTextResolver,
+  renderBotTextVars,
+  type BotTextResolver,
+  type BotTextVars,
+} from "./bot-messages";
 import type { Api } from "grammy";
 import {
   autoApproveUser,
@@ -90,6 +96,8 @@ export interface CodeCheckInput {
   texts?: Record<string, string>;
   /** v3.0.3 文案变量（{{bot_name}}/{{bot_username}}）：bot 路径从 ctx.me 取值传入 */
   textVars?: BotTextVars;
+  /** v4.0.9 i18n：按用户语言解析文案（bot 路径传入 ctx.t；仿真路径不传 = 中文） */
+  t?: BotTextResolver;
 }
 
 /**
@@ -101,8 +109,16 @@ export interface CodeCheckInput {
  */
 export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<CodeCheckResult> {
   const code = input.code.trim();
+  const legacyVars = input.textVars ?? {};
+  const t: BotTextResolver =
+    input.t ??
+    createBotTextResolver({ texts: input.texts ?? {}, textsI18n: {} }, BOT_DEFAULT_LOCALE, {
+      bot_name: legacyVars.botName ?? "",
+      bot_username: legacyVars.botUsername ? `@${legacyVars.botUsername}` : "",
+      chat_title: legacyVars.chatTitle ?? "",
+    });
   if (!code) {
-    return { outcome: "no_pending", replyText: "请输入验证码" };
+    return { outcome: "no_pending", replyText: t("code_empty_input") };
   }
 
   const pending = input.preloaded ?? (await getPendingCodeContext(input.userId));
@@ -127,7 +143,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
     const ok = expected.length > 0 && normalizedInput.toLowerCase() === expected.toLowerCase();
     verdict = {
       ok,
-      reason: ok ? "" : "验证码不正确",
+      reason: ok ? "" : t("code_self_mismatch_reason"),
       submittedLabel: `code_self:${code}`,
     };
   } else if (session.method === "code_api") {
@@ -135,18 +151,18 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
     // 校验按会话记录的方式执行，管理端事后改配置不影响进行中的会话
     const methodId = session.methodId ?? null;
     if (!methodId) {
-      return { outcome: "method_missing", replyText: "当前验证方式不可用，请联系管理员" };
+      return { outcome: "method_missing", replyText: t("code_method_unavailable") };
     }
 
     const method = await getVerificationMethod(methodId);
     if (!method || !method.enabled) {
-      return { outcome: "method_missing", replyText: "当前验证方式不可用，请联系管理员" };
+      return { outcome: "method_missing", replyText: t("code_method_unavailable") };
     }
 
     const apiConfig = parseCodeApiConfig(method.config);
     if (!apiConfig) {
       console.error(`Invalid code API config for method ${method.id}`);
-      return { outcome: "bad_config", replyText: "验证配置异常，请联系管理员" };
+      return { outcome: "bad_config", replyText: t("code_bad_config") };
     }
 
     const result = await verifyCodeExternally(
@@ -168,7 +184,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
     // captcha（WebApp 人机验证）等会话不走验证码校验管道。
     // v2.0.1 前该分支仅在 method_id 为空时触达（文案如下）；
     // method_id 偏好落库后显式隔离，保证 captcha 会话行为逐字不变。
-    return { outcome: "method_missing", replyText: "当前验证方式不可用，请联系管理员" };
+    return { outcome: "method_missing", replyText: t("code_method_unavailable") };
   }
 
   if (!verdict.ok) {
@@ -177,7 +193,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
       // 服务端已在 verifyCodeExternally 内自动重试 3 次，全部失败后才走到这里。
       return {
         outcome: "network_error",
-        replyText: `${verdict.reason}\n本次未消耗尝试次数，请稍后重新发送验证码。`,
+        replyText: t("code_network_error_reason", { reason: verdict.reason }),
         reason: verdict.reason,
         networkError: true,
       };
@@ -253,7 +269,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
         outcome: "failed_expired",
         // v3.0.3：次数用尽回复走文案配置中心 texts.attempts_exhausted（默认
         // 「超出验证次数, 请重新申请加入群组」）；置空 = 不发送（空串调用方跳过）。
-        replyText: composeAttemptsExhaustedReply(input.texts, stayedInGroup, input.textVars ?? {}),
+        replyText: composeAttemptsExhaustedReply(t, stayedInGroup),
         reason: verdict.reason,
         remaining: 0,
         reapplyChatId: joinRequest.chatId !== 0n ? joinRequest.chatId.toString() : null,
@@ -268,7 +284,8 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
       replyText: renderBotTextVars(
         composeFailureReply(
           settings?.failureText,
-          `错误原因：${verdict.reason}\n剩余尝试次数：${remaining}`,
+          t("code_failure_detail", { reason: verdict.reason, remaining }),
+          t,
         ),
         input.textVars ?? {},
       ),
@@ -282,7 +299,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
     captchaResponse: verdict.submittedLabel,
   });
   if (!completed) {
-    return { outcome: "session_stale", replyText: "验证会话已失效，请重新申请加群" };
+    return { outcome: "session_stale", replyText: t("code_session_stale") };
   }
 
   let approved = false;
@@ -303,7 +320,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
       : "仿真环境：加群申请状态更新失败";
     console.log(`Simulator join request auto-approved for token ${session.token.slice(0, 8)}...`);
   } else if (groupChannel) {
-    const completion = await completeGroupVerification(session.token, input.eventApi);
+    const completion = await completeGroupVerification(session.token, input.eventApi, input.t);
     approved = completion.success;
     if (!completion.success) {
       approvalNote = completion.error ?? undefined;
@@ -311,7 +328,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
     }
   } else if (joinRequest.requestType === "direct") {
     // 直连入群路径（v1.1.3，私聊模式）：用户已物理在群内，无需 Telegram 审批，落库标记通过 + 私聊祝贺
-    const completion = await completeDirectJoinVerification(session.token, input.eventApi);
+    const completion = await completeDirectJoinVerification(session.token, input.eventApi, input.t);
     approved = completion.success;
     if (!completion.success) {
       approvalNote = completion.error ?? undefined;
@@ -322,6 +339,7 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
       session.token,
       input.eventApi,
       input.notificationChatId,
+      input.t,
     );
     approved = approval.success;
     if (!approval.success) {
@@ -334,40 +352,33 @@ export async function evaluateSubmittedCode(input: CodeCheckInput): Promise<Code
     outcome: "success",
     // v3.0.2/3.0.3：成功文案显式置空 = 不发送（replyText 空串，调用方判空跳过）；支持变量插值
     replyText: approved
-      ? renderBotTextVars(composeSuccessReply(settings?.successText), input.textVars ?? {})
-      : `验证码正确，但自动批准入群失败：${approvalNote ?? "Telegram 审批未完成"}。请联系群管理员处理。`,
+      ? renderBotTextVars(composeSuccessReply(settings?.successText, t), input.textVars ?? {})
+      : t("code_approve_failed", { note: approvalNote ?? t("code_approve_failed_default_note") }),
     approved,
     approvalNote,
   };
 }
 
 /** 失败文案组装：NULL = 未配置回落默认；显式空串 = 用户选择不发送（返回空串，调用方跳过） */
-function composeFailureReply(base: string | null | undefined, detail: string): string {
-  const text = base ?? "❌ 验证码错误，请重试。";
+function composeFailureReply(base: string | null | undefined, detail: string, t: BotTextResolver): string {
+  const text = base ?? t("code_wrong_code");
   if (!text.trim()) return "";
   return `${text}\n${detail}`;
 }
 
 /** 成功文案组装：NULL = 未配置回落默认；显式空串 = 用户选择不发送（返回空串，调用方跳过） */
-function composeSuccessReply(base: string | null | undefined): string {
-  return base ?? "✅ 验证成功，欢迎加入！";
+function composeSuccessReply(base: string | null | undefined, t: BotTextResolver): string {
+  return base ?? t("code_success_default");
 }
 
 /**
- * 次数用尽提示组装（v3.0.3）：走文案配置中心 texts.attempts_exhausted
- * （默认「超出验证次数, 请重新申请加入群组」）；支持变量插值；置空 = 不发送（返回空串）。
+ * 次数用尽提示组装（v3.0.3）：走文案配置中心 attempts_exhausted（按用户语言解析）；
+ * 支持变量插值；置空 = 不发送（返回空串）。
  */
-function composeAttemptsExhaustedReply(
-  texts: Record<string, string> | undefined,
-  stayedInGroup: boolean,
-  vars: BotTextVars = {},
-): string {
-  const text = renderBotTextVars(
-    (texts?.attempts_exhausted ?? BOT_TEXT_DEFAULTS.attempts_exhausted ?? "").trim(),
-    vars,
-  );
+function composeAttemptsExhaustedReply(t: BotTextResolver, stayedInGroup: boolean): string {
+  const text = t("attempts_exhausted").trim();
   if (!text) return "";
-  return stayedInGroup ? `${text}（你仍保留在群组中）` : text;
+  return stayedInGroup ? `${text}${t("code_attempts_stay_suffix")}` : text;
 }
 
 /**

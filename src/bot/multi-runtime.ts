@@ -18,7 +18,7 @@ import {
   consumeTgApiUnlock,
   type BotRow,
 } from "@/database/operations";
-import { installBotMenu, parseBotMenuConfig, createMenuCommandRegistry, scopeCommandRunnerToGroup, sendMenuMessage, type BotMenuConfig, type MenuCommandRegistry, type MenuCommandRunner } from "@/services/bot-menu";
+import { collectKeyboardReplyButtons, installBotMenu, KEYBOARD_REPLY_MENU_PREFIX, parseBotMenuConfig, createMenuCommandRegistry, scopeCommandRunnerToGroup, sendMenuMessage, type BotMenuConfig, type MenuCommandRegistry, type MenuCommandRunner, type MenuNode, REPLY_MENU_PREFIX } from "@/services/bot-menu";
 import {
   findKeyboardButtonByText,
   findKeyboardParentRowsByText,
@@ -27,9 +27,29 @@ import {
   type CustomKeyboardButton,
   type CustomKeyboardConfig,
 } from "@/services/custom-keyboard";
-import { normalizeReplyContent, countMenuStats } from "@/services/menu-config";
+import {
+  countMenuStats,
+  hasInlineButtons,
+  normalizeReplyContent,
+  varsFromContext,
+  localizedButtonText,
+} from "@/services/menu-config";
 import { filterTelegramMenuCommands } from "@/services/telegram-commands";
-import { renderBotTextVars, resolveBotTexts, type BotTextVars } from "@/services/bot-messages";
+import {
+  BOT_DEFAULT_LOCALE,
+  BOT_SECONDARY_LOCALE,
+  LOCALE_KEY_PATTERN,
+  BOT_TEXT_DEF_MAP,
+  createBotTextResolver,
+  negotiateBotLocale,
+  parseBotTexts,
+  parseBotTextsI18n,
+  renderBotTextVars,
+  resolveBotTexts,
+  supportedBotLocales,
+  type BotTextSource,
+  type BotTextVars,
+} from "@/services/bot-messages";
 import { parseBotFeatureConfig, resolveInterfaceMode, type BotFeatureConfig } from "@/services/bot-feature-config";
 import { CommandGroup } from "@grammyjs/commands";
 import { codeQuestion } from "./verification-question";
@@ -40,6 +60,8 @@ import { clearTgApiConversationState } from "./handlers/tgapi-conversation";
 import { registerCheckinBareText } from "./handlers/checkin";
 import { registerKeywordAutoReply } from "./handlers/keywords";
 import { registerBadwordModeration } from "./handlers/moderation";
+import { botText, replyText } from "./handlers/i18n";
+import { openSupportMenu, registerSupportHandlers, resolveSupportTextsForBot, supportDepsMiddleware, SUPPORT_COMMAND_NAME, type SupportRuntimeDeps } from "./handlers/support";
 import { normalizeTgApiSection, type TgApiBotConfig } from "@/services/tgapi-config";
 import { buildSessionMiddleware } from "./session-storage";
 import { registerChatTracking } from "./chat-tracking";
@@ -92,6 +114,8 @@ interface BotProfileConfig {
   welcomeText?: string;
   /** v3.0.2 文案配置中心：key → 文案文本（services/bot-messages.ts BOT_TEXT_DEFS；空串 = 不发送） */
   texts?: Record<string, string>;
+  /** v4.0.9 i18n：语言 → (key → 文案)，存放英文及用户追加语言的文案（中文沿用 texts） */
+  textsI18n?: unknown;
   /** v2.2.0 自定义键盘（ReplyKeyboard）：通用机器人附加到 /start 欢迎消息；TGAPI 机器人由 tgapi.customKeyboard 承载（互斥切换见 services/custom-keyboard.ts） */
   customKeyboard?: unknown;
 }
@@ -304,7 +328,11 @@ async function applyMenuButton(bot: Bot<BotContext>, menuButton: NonNullable<Bot
     const url = menuButton.url?.trim();
     if (!url) return;
     await bot.api.setChatMenuButton({
-      menu_button: { type: "web_app", text: menuButton.text?.trim() || "打开应用", web_app: { url } },
+      menu_button: {
+        type: "web_app",
+        text: menuButton.text?.trim() || BOT_TEXT_DEF_MAP.kb_menu_button_default.defaultValue,
+        web_app: { url },
+      },
     });
     return;
   }
@@ -382,6 +410,34 @@ async function createMenuBot(row: BotRow, menuConfig: BotMenuConfig, mode: Effec
   registerChatTracking(bot, row.token);
   // v2.1.2 邀请链接台账：任何路径 createChatInviteLink 成功后统一落库（群组管理可查看/撤销）
   registerInviteLinkTracking(bot, row.token);
+  // v4.0.9 i18n：语言协商 + ctx.t —— 会话中间件之后、全部处理器（含菜单插件/客服支持）之前注入，
+  // 协商顺序与 @grammyjs/i18n 默认协商器一致：会话已选语言 → from.language_code（仅命中已配置语言，
+  // 英文始终可用）→ 默认语言。TGAPI 申请机器人沿用既有「非中文用户一律英文」；其他机器人默认中文。
+  const textSource: BotTextSource = {
+    texts: parseBotTexts(profile.texts),
+    textsI18n: parseBotTextsI18n(profile.textsI18n),
+  };
+  const tgapiTextsRaw = normalizeTgApiSection(profile.tgapi).texts as Record<string, unknown> | undefined;
+  const botLocales = [
+    ...supportedBotLocales(textSource),
+    ...Object.keys(tgapiTextsRaw ?? {}).filter((lang) => LOCALE_KEY_PATTERN.test(lang)),
+  ];
+  const i18nBotVars = { botName: row.name, botUsername: row.username ?? null };
+  bot.use(async (ctx, next) => {
+    ctx.locale = negotiateBotLocale({
+      remembered: ctx.session?.tgapiLang,
+      languageCode: ctx.from?.language_code,
+      supported: botLocales,
+      nonZhDefault: profile.tgapi?.enabled ? BOT_SECONDARY_LOCALE : BOT_DEFAULT_LOCALE,
+    });
+    const locale = ctx.locale;
+    ctx.t = createBotTextResolver(textSource, locale, {
+      ...varsFromContext(ctx),
+      bot_name: i18nBotVars.botName.trim() || "TGuard",
+      bot_username: i18nBotVars.botUsername ? `@${i18nBotVars.botUsername}` : "",
+    });
+    await next();
+  });
   // v2.1.16 TGAPI 机器人菜单按钮过期拦截（需求4：旧消息内嵌按钮过时失效）：
   // /start 每次发新初始消息并移除旧键盘（台账记录最新菜单消息 id）；超 Telegram 48h
   // 编辑窗口无法移除的旧消息按钮，点击时按台账比对 message_id 提示已过期并引导重新 /start。
@@ -391,20 +447,41 @@ async function createMenuBot(row: BotRow, menuConfig: BotMenuConfig, mode: Effec
     const guardedBotId = row.id;
     bot.use(async (ctx, next) => {
       const data = ctx.callbackQuery?.data ?? "";
-      if (data.startsWith("tg:") && data.includes("/") && ctx.from) {
+      // v4.0.8：「发送一条消息」附加的内嵌按钮（回复消息上的按钮）不属于初始消息菜单，
+      // 不参与 menuMessageId 过期比对
+      const isReplyMenuCallback =
+        data.startsWith(REPLY_MENU_PREFIX) || data.startsWith(KEYBOARD_REPLY_MENU_PREFIX);
+      if (data.startsWith("tg:") && !isReplyMenuCallback && data.includes("/") && ctx.from) {
         const messageId = ctx.callbackQuery?.message?.message_id;
         const botUser = await getTgApiBotUser(guardedBotId, BigInt(ctx.from.id));
         if (botUser?.menuMessageId && messageId && botUser.menuMessageId !== messageId) {
-          await ctx.answerCallbackQuery({
-            text: "此菜单已过期，请发送 /start 获取最新菜单",
-            show_alert: true,
-          });
+          const outdated = botText(ctx, "kb_menu_outdated");
+          await ctx.answerCallbackQuery(outdated.trim() ? { text: outdated, show_alert: true } : {});
           return;
         }
       }
       await next();
     });
   }
+  // v4.0.8 自定义键盘（通用机器人 = bots.config.customKeyboard；TGAPI 申请机器人 = tgapi.customKeyboard）：
+  // 客服支持流程结束后恢复原键盘；其中「发送一条消息」附加的内嵌按钮随菜单树一并注册
+  const supportKeyboard =
+    parseCustomKeyboardConfig(profile.customKeyboard) ??
+    (profile.tgapi?.enabled ? normalizeTgApiSection(profile.tgapi).customKeyboard : null);
+  // v4.0.8 客服支持 / 用户反馈运行时依赖（文案解析 / 恢复键盘 / 机器人用户名）：
+  // 必须先于菜单插件注入 —— 菜单插件的「客服支持」按钮动作在后续中间件之前执行
+  const supportDeps: SupportRuntimeDeps = {
+    botId: row.id,
+    resolveTexts: (ctx) => resolveSupportTextsForBot(profile, (ctx as BotContext).locale ?? "zh"),
+    restoreMarkup: (ctx) =>
+      supportKeyboard
+        ? renderCustomKeyboardMarkup(supportKeyboard, (ctx as BotContext).locale)
+        : { remove_keyboard: true },
+    botUsername: row.username ?? null,
+    tgapiEnabled: profile.tgapi?.enabled === true,
+    botName: row.name,
+  };
+  bot.use(supportDepsMiddleware(supportDeps));
   // 官方 @grammyjs/menu 菜单插件（v1.1.1）：回调路由/子菜单导航/过期恢复全由插件处理
   // v2.1.10：同实例创建「执行指令」按钮注册表（能力注册阶段按指令菜单弹窗勾选填充）
   const menuCommands = createMenuCommandRegistry();
@@ -416,10 +493,15 @@ async function createMenuBot(row: BotRow, menuConfig: BotMenuConfig, mode: Effec
     botName: row.name,
     botUsername: row.username ?? null,
   });
+  // v4.0.8 自定义键盘按钮「发送一条消息」附加的内嵌按钮：键盘按钮点击发送消息时经
+  // reply_markup 携带，其按钮回调由官方菜单插件路由
+  const keyboardReplyNodes = collectKeyboardReplyButtons(supportKeyboard).map(
+    (entry) => entry.button.action?.inlineButtons as MenuNode,
+  );
   const instanceMenu = installBotMenu(bot, renderedMenuConfig, menuCommands, {
     botId: row.id,
     panelRequired: menuFeature.gateMenuRequired === true,
-  });
+  }, keyboardReplyNodes);
   // v2.1.12 菜单「外部验证 API」按钮：验证码回复通道（force-reply StatelessQuestion）。
   // 必须装在会话中间件之后（handler 读写 ctx.session.menuVerify）；与群组验证
   // codeQuestion（tgcode）并列独立问题，按消息内嵌 id 精确路由互不串扰。
@@ -431,6 +513,9 @@ async function createMenuBot(row: BotRow, menuConfig: BotMenuConfig, mode: Effec
     ctx.botMenu = instanceMenu;
     await next();
   });
+  // v4.0.8 客服支持 / 用户反馈（工单）：回调与输入处理器必须在全部能力处理器之前注册
+  //（指令 / 自定义键盘 / TGAPI 对话流程会消费私聊消息，等待工单内容时须由本处理器优先受理）
+  registerSupportHandlers(bot, supportDeps);
   bot.catch((error) => {
     console.error(`Menu bot #${row.id} update error:`, error.error);
     // v4.0.6 Bad replay 自愈：部署新代码后，D1 中持久化的旧对话状态与新代码
@@ -445,8 +530,8 @@ async function createMenuBot(row: BotRow, menuConfig: BotMenuConfig, mode: Effec
           .catch((cleanupError: unknown) => {
             console.error(`Menu bot #${row.id} Bad replay 状态清理失败 (chat ${chatId}):`, cleanupError);
           });
-        void error.ctx
-          ?.reply("⚠️ 会话状态已失效，请重新发送 /start 开始。")
+        const resetNotice = error.ctx ? botText(error.ctx, "kb_conversation_reset") : "";
+        void (resetNotice.trim() ? error.ctx?.reply(resetNotice) : Promise.resolve())
           .catch((replyError: unknown) => {
             console.error(`Menu bot #${row.id} Bad replay 提示发送失败 (chat ${chatId}):`, replyError);
           });
@@ -507,6 +592,7 @@ async function registerBotCapabilities(
     ctx.startWelcomeText = typeof profile.welcomeText === "string" ? profile.welcomeText : undefined;
     // v3.0.2 文案配置中心：bots.config.texts 与默认值合并注入（handler 统一取 ctx.botTexts）
     ctx.botTexts = resolveBotTexts(profile.texts);
+    ctx.botTextsI18n = parseBotTextsI18n(profile.textsI18n);
     // v3.0.6 群管家套件：注入机器人行 id 与功能面板配置，供群管家指令运行时门禁
     // （签到积分/关键词/违规词指令读 ctx.botId 落库、读 ctx.botFeature 判面板开关）
     ctx.botId = botId;
@@ -536,9 +622,18 @@ async function registerBotCapabilities(
       ? null
       : parseCustomKeyboardConfig(profile.customKeyboard);
   if (instanceKeyboard) {
-    const keyboardMarkup = renderCustomKeyboardMarkup(instanceKeyboard);
+    // v4.0.9 i18n：键盘按钮文案按语言渲染（按语言缓存，同一语言只构建一次）
+    const keyboardMarkups = new Map<string, ReturnType<typeof renderCustomKeyboardMarkup>>();
+    // v4.0.8 键盘按钮「发送一条消息」附加的内嵌按钮：按键盘树遍历序号取回实例菜单树中
+    // 已注册的菜单（createMenuBot 以同一遍历顺序注册，菜单 id = KEYBOARD_REPLY_MENU_PREFIX + 序号）
+    const keyboardReplyButtons = collectKeyboardReplyButtons(instanceKeyboard);
     bot.use(async (ctx, next) => {
-      ctx.customKeyboard = keyboardMarkup;
+      let markup = keyboardMarkups.get(ctx.locale ?? "zh");
+      if (!markup) {
+        markup = renderCustomKeyboardMarkup(instanceKeyboard, ctx.locale);
+        keyboardMarkups.set(ctx.locale ?? "zh", markup);
+      }
+      ctx.customKeyboard = markup;
       await next();
     });
     bot.on("message:text", async (ctx, next) => {
@@ -574,24 +669,33 @@ async function registerBotCapabilities(
           await runner(ctx);
           return;
         }
-        await ctx.reply(
-          `⚠️ 指令 /${target || "（未指定）"} 暂不可用，请稍后重试。`,
-        );
+        await replyText(ctx, "kb_command_unavailable", { command: target || botText(ctx, "kb_command_unspecified") });
         return;
       }
       if (action?.type === "reply" && ctx.chat) {
-        await sendMenuMessage(ctx.api, ctx.chat.id, normalizeReplyContent(action), {});
+        let replyMarkup: BotContext["botMenu"];
+        if (hasInlineButtons(action)) {
+          const entry = keyboardReplyButtons.find((item) => item.button === button);
+          replyMarkup = entry ? (ctx as BotContext).botMenu?.at(entry.menuId) : undefined;
+          if (!replyMarkup) {
+            console.error(
+              `[keyboard] bot #${String(botId)} 按钮「${button.text}」附加的消息内嵌按钮菜单未注册（menuId=${entry?.menuId ?? "未找到"}）`,
+            );
+          }
+        }
+        await sendMenuMessage(ctx.api, ctx.chat.id, normalizeReplyContent(action), replyMarkup ? { replyMarkup } : {});
         return;
       }
       // 打开链接：回复携带 InlineKeyboard URL 按钮（ReplyKeyboard 按钮不支持原生 URL）
       if (action?.type === "url" && ctx.chat) {
         const url = (action.url ?? "").trim();
         if (!/^https?:\/\//.test(url)) {
-          await ctx.reply("⚠️ 该按钮链接地址暂不可用，请稍后重试。");
+          await replyText(ctx, "kb_url_invalid");
           return;
         }
-        await ctx.api.sendMessage(ctx.chat.id, action.text || button.text, {
-          reply_markup: { inline_keyboard: [[{ text: button.text, url }]] },
+        const openLabel = localizedButtonText(ctx.locale, button);
+        await ctx.api.sendMessage(ctx.chat.id, action.text || openLabel, {
+          reply_markup: { inline_keyboard: [[{ text: openLabel, url }]] },
         });
         return;
       }
@@ -599,7 +703,7 @@ async function registerBotCapabilities(
       if (action?.type === "web_app" && ctx.chat) {
         const url = (action.url ?? "").trim();
         if (!/^https:\/\//.test(url)) {
-          await ctx.reply("⚠️ 该按钮暂不可用，请稍后重试。");
+          await replyText(ctx, "kb_button_unavailable");
           return;
         }
         if (ctx.chat.type === "private") {
@@ -637,8 +741,8 @@ async function registerBotCapabilities(
           options: instanceKeyboard.options,
           root: { rows: button.submenu.rows },
         };
-        await ctx.api.sendMessage(ctx.chat.id, action.text || button.text, {
-          reply_markup: renderCustomKeyboardMarkup(submenuConfig),
+        await ctx.api.sendMessage(ctx.chat.id, action.text || localizedButtonText(ctx.locale, button), {
+          reply_markup: renderCustomKeyboardMarkup(submenuConfig, ctx.locale),
         });
         return;
       }
@@ -649,8 +753,8 @@ async function registerBotCapabilities(
           options: instanceKeyboard.options,
           root: { rows: parentRows },
         };
-        await ctx.api.sendMessage(ctx.chat.id, action.text || button.text, {
-          reply_markup: renderCustomKeyboardMarkup(parentConfig),
+        await ctx.api.sendMessage(ctx.chat.id, action.text || localizedButtonText(ctx.locale, button), {
+          reply_markup: renderCustomKeyboardMarkup(parentConfig, ctx.locale),
         });
         return;
       }
@@ -693,6 +797,11 @@ async function registerBotCapabilities(
         commandIds: Array.isArray(profile.commandIds) ? profile.commandIds : [],
         // v2.3 功能配置（键盘按钮「门禁解锁」/键盘面板门禁开关）
         feature,
+        // v4.0.9 共享文案源（键盘按钮提示等按语言取值）
+        textSource: {
+          texts: parseBotTexts(profile.texts),
+          textsI18n: parseBotTextsI18n(profile.textsI18n),
+        },
       },
     );
   }
@@ -781,6 +890,11 @@ async function registerBotCapabilities(
         commandName,
         async (ctx) => {
           await withCommandGate(commandName, async () => {
+            // v4.0.8 /support = 客服支持 / 用户反馈入口（工单），与按钮交互同源
+            if (commandName === SUPPORT_COMMAND_NAME) {
+              await openSupportMenu(ctx as BotContext, "");
+              return;
+            }
             await ctx.reply(`⌨️ /${commandName}\n\n${intro}`);
           })(ctx as BotContext);
         },

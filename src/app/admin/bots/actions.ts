@@ -18,6 +18,8 @@ import {
 import { logOperation, requirePermission } from "@/lib/auth";
 import { parseBotMenuConfig, sendMenuMessage, validateMenuConfig, renderMenuMarkup } from "@/services/bot-menu";
 import { parseCustomKeyboardConfig } from "@/services/custom-keyboard";
+import { BOT_TEXT_DEF_MAP } from "@/services/bot-messages";
+import { LOCALE_KEY_PATTERN } from "@/services/menu-config";
 import { deployBotAndReport } from "@/services/bot-deploy";
 import {
   acquireMenuBot,
@@ -836,6 +838,34 @@ export async function saveBotFeatureConfigAction(formData: FormData): Promise<vo
     // 空对象 = 全部回落默认值，直接移除字段保持 config 精简
     if (Object.keys(texts).length > 0) next.texts = texts;
     else delete next.texts;
+  }
+
+  // v4.0.9 其他语言文案：bots.config.textsI18n（语言 key → 文案 key → 文案）。
+  // 只保留注册表内的文案 key 与合法语言 key；与注册表英文默认值逐字相同的值不落库
+  //（等价于「使用默认英文」），显式空串保留（= 该语言不发送该条消息）。
+  if (formData.has("texts_i18n_json")) {
+    let i18n: Record<string, Record<string, string>> = {};
+    try {
+      const parsed = JSON.parse(String(formData.get("texts_i18n_json") ?? "{}")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [locale, node] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!LOCALE_KEY_PATTERN.test(locale) || !node || typeof node !== "object" || Array.isArray(node)) continue;
+          const entries: Record<string, string> = {};
+          for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+            const def = BOT_TEXT_DEF_MAP[key];
+            if (!def || typeof value !== "string") continue;
+            const text = value.replace(/\r\n?/g, "\n").slice(0, 3500);
+            if (locale !== "zh" && text === (def.en || def.defaultValue)) continue;
+            entries[key] = text;
+          }
+          if (Object.keys(entries).length > 0) i18n[locale] = entries;
+        }
+      }
+    } catch {
+      redirect(botPath({ error: "invalid-texts" }));
+    }
+    if (Object.keys(i18n).length > 0) next.textsI18n = i18n;
+    else delete next.textsI18n;
   }
 
   // —— 隐私模式 + 指令勾选（与 saveTgApiBotAction / saveBotCommandMenuAction 同存储位） ——

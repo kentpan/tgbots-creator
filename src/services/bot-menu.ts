@@ -4,8 +4,10 @@ import { Menu } from "@grammyjs/menu";
 import type { BotContext } from "@/bot/context";
 import {
   countMenuStats,
+  hasInlineButtons,
   isHttpUrl,
   isValidTgApiMenuFunc,
+  localizedButtonText,
   MENU_MAX_BUTTONS_PER_ROW,
   MENU_MAX_BUTTONS_TOTAL,
   MENU_MAX_DEPTH,
@@ -19,7 +21,13 @@ import {
   type MenuNode,
   type MenuTgApiResponse,
 } from "@/services/menu-config";
+import type { CustomKeyboardButton, CustomKeyboardConfig, CustomKeyboardRow } from "@/services/custom-keyboard";
 import { startMenuVerifyFlow } from "@/bot/handlers/menu-verify";
+import { botText, replyText } from "@/bot/handlers/i18n";
+import { BOT_DEFAULT_LOCALE, createBotTextResolver } from "@/services/bot-messages";
+
+/** v4.0.9：没有机器人配置上下文的发送点（管理端直发消息）使用注册表的默认中文文案 */
+const DEFAULT_TEXT_RESOLVER = createBotTextResolver({ texts: {}, textsI18n: {} }, BOT_DEFAULT_LOCALE);
 
 export * from "@/services/menu-config";
 
@@ -43,6 +51,25 @@ export * from "@/services/menu-config";
 
 /** 根菜单节点 id */
 export const MENU_ROOT_ID = "tg:root";
+
+/**
+ * v4.0.8「发送一条消息」附加的消息内嵌按钮菜单 id 前缀（后接构建序号）。
+ * 独立前缀使其与主菜单/子菜单 id（tg:root.行.列）可区分：TGAPI 机器人的
+ * 「旧初始消息按钮过时失效」拦截按 menuMessageId 比对，只针对初始消息上的
+ * 主菜单按钮，附加在回复消息上的按钮不参与该比对。
+ */
+export const REPLY_MENU_PREFIX = "tg:reply:";
+
+/** 自定义键盘按钮「发送一条消息」附加的内嵌按钮菜单 id 前缀（后接键盘树遍历序号） */
+export const KEYBOARD_REPLY_MENU_PREFIX = "tg:kbreply:";
+
+/** 该菜单 id 是否为「发送一条消息」附加内嵌按钮的根（其内按钮动作完成后不向上级菜单返回） */
+function isAttachedRootMenuId(menuId: string): boolean {
+  for (const prefix of [REPLY_MENU_PREFIX, KEYBOARD_REPLY_MENU_PREFIX]) {
+    if (menuId.startsWith(prefix) && !menuId.slice(prefix.length).includes(".")) return true;
+  }
+  return false;
+}
 
 /**
  * 官方 Menu 子类：render 在插件类型层声明为 protected（仅限类内渲染），
@@ -114,9 +141,7 @@ export function scopeCommandRunnerToGroup(
       await runner(ctx);
       return;
     }
-    await ctx.reply(
-      `⚠️ /${commandName} 是群组私有指令，仅在绑定的群组（ID ${boundChatId}）内可用。`,
-    );
+    await replyText(ctx as unknown as BotContext, "kb_command_private_only", { command: commandName, chat_id: String(boundChatId) });
   };
 }
 
@@ -126,8 +151,14 @@ function appendButton(
   parentId: string,
   registry?: MenuCommandRegistry,
   gate?: { botId: bigint; panelRequired: boolean },
+  /** v4.0.8 该按钮「发送一条消息」附加内嵌按钮对应的已注册菜单 id（无附加 = undefined） */
+  replyMenuId?: string,
 ): void {
   const action = button.action;
+  // v4.0.9 i18n：按钮文案在渲染/点击时按用户语言取值（中文 = text，其他语言 = textI18n）
+  const label = (ctx: Context) => localizedButtonText((ctx as unknown as BotContext).locale, button);
+  // v4.0.8 附加内嵌按钮的根菜单视同根菜单：其内按钮动作完成后不向上级（回复按钮所在菜单）返回
+  const treatAsRoot = parentId === MENU_ROOT_ID || isAttachedRootMenuId(parentId);
   // v2.3 门禁前置（功能配置面板开关 或 按钮级 gateRequired）：未解锁点击 → 私聊解锁挑战。
   // 导航类按钮（子菜单/返回）与 Telegram 原生按钮（url/webApp/switchInline）不拦截 ——
   // 原生按钮点击由 Telegram 客户端直接处理，机器人无法介入（如实限制，不做假拦截）。
@@ -155,7 +186,7 @@ function appendButton(
           });
       }
       await handler(ctx);
-      if (action.backAfterAction !== false && parentId !== MENU_ROOT_ID) {
+      if (action.backAfterAction !== false && !treatAsRoot) {
         (ctx as unknown as { menu?: { back: () => void } }).menu?.back();
       }
     };
@@ -170,7 +201,7 @@ function appendButton(
       const { parseBotFeatureConfig } = await import("@/services/bot-feature-config");
       const botRow = await getBot(gate.botId);
       if (!botRow) {
-        await ctx.reply("⚠️ 机器人配置读取失败，请稍后重试。");
+        await replyText(ctx as unknown as BotContext, "kb_config_read_failed");
         return;
       }
       const feature = parseBotFeatureConfig(botRow.config, false);
@@ -189,37 +220,33 @@ function appendButton(
     case "url": {
       const url = action.url?.trim() ?? "";
       if (isHttpUrl(url)) {
-        menu.url(button.text, url);
+        menu.url(label, url);
         return;
       }
-      menu.text(button.text, (ctx) =>
-        ctx.reply("⚠️ 该按钮链接地址暂不可用，请稍后重试。"),
-      );
+      menu.text(label, (ctx) => replyText(ctx as unknown as BotContext, "kb_url_invalid"));
       return;
     }
     case "web_app": {
       const url = action.url?.trim() ?? "";
       if (isHttpUrl(url)) {
-        menu.webApp(button.text, url);
+        menu.webApp(label, url);
         return;
       }
-      menu.text(button.text, (ctx) =>
-        ctx.reply("⚠️ 该按钮暂不可用，请稍后重试。"),
-      );
+      menu.text(label, (ctx) => replyText(ctx as unknown as BotContext, "kb_button_unavailable"));
       return;
     }
     case "switch_inline": {
-      menu.switchInline(button.text, action.switch_query ?? "");
+      menu.switchInline(label, action.switch_query ?? "");
       return;
     }
     case "switch_inline_current": {
-      menu.switchInlineCurrent(button.text, action.switch_query ?? "");
+      menu.switchInlineCurrent(label, action.switch_query ?? "");
       return;
     }
     case "submenu": {
       // 完整子菜单在 buildNodeMenu 中统一处理（先加按钮、后 register，见其注释）
       if (!button.submenu) {
-        menu.text(button.text, (ctx) => ctx.reply("⚠️ 该按钮指向的子菜单不存在"));
+        menu.text(label, (ctx) => replyText(ctx as unknown as BotContext, "kb_submenu_missing"));
       }
       return;
     }
@@ -227,15 +254,16 @@ function appendButton(
       // v2.1.10：点击等同用户发送 /指令 —— 按指令名查注册表真实执行；
       // 注册表由运行实例在能力注册阶段填充（内置 + 已启用自定义指令）
       const commandName = (action.target ?? "").trim().replace(/^\//, "");
-      menu.text(button.text, withGate(async (ctx) => {
+      menu.text(label, withGate(async (ctx) => {
         const runner = registry?.runners.get(commandName);
         if (runner) {
           await runner(ctx);
           return;
         }
-        await ctx.reply(
-          `⚠️ 指令 /${commandName || "（未指定）"} 暂不可用，请稍后重试。`,
-        );
+        const bctx = ctx as unknown as BotContext;
+        await replyText(bctx, "kb_command_unavailable", {
+          command: commandName || botText(bctx, "kb_command_unspecified"),
+        });
       }));
       return;
     }
@@ -250,11 +278,9 @@ function appendButton(
       const response = action.tgapi_response;
       const success = action.tgapi_success;
       const fail = action.tgapi_fail;
-      menu.text(button.text, withGate(async (ctx) => {
+      menu.text(label, withGate(async (ctx) => {
         if (!func || !registry?.tgapiFuncRunner) {
-          await ctx.reply(
-            "⚠️ TGAPI 功能按钮仅 TGAPI 申请机器人支持：请在机器人配置中启用 TGAPI 申请。",
-          );
+          await replyText(ctx as unknown as BotContext, "kb_tgapi_only");
           return;
         }
         await registry.tgapiFuncRunner(ctx, { func, unlock, relock, value, response, success, fail });
@@ -262,12 +288,12 @@ function appendButton(
       return;
     }
     case "back": {
-      // 子菜单内：官方 back 导航到父菜单；根菜单没有父级，给出确定提示
-      if (parentId !== MENU_ROOT_ID) {
-        menu.back(button.text);
+      // 子菜单内：官方 back 导航到父菜单；根菜单（及附加内嵌按钮的根）没有父级，给出确定提示
+      if (!treatAsRoot) {
+        menu.back(label);
         return;
       }
-      menu.text(button.text, (ctx) => ctx.reply("已在主菜单"));
+      menu.text(label, (ctx) => replyText(ctx as unknown as BotContext, "kb_back_at_root"));
       return;
     }
     case "verify": {
@@ -276,22 +302,32 @@ function appendButton(
       // 提示/成功/失败文案可自定义（menu-verify.ts 全链路处理）。
       const verify = action.verify;
       if (!verify?.method_id) {
-        menu.text(button.text, (ctx) =>
-          ctx.reply("⚠️ 该验证暂不可用，请稍后重试。"),
-        );
+        menu.text(label, (ctx) => replyText(ctx as unknown as BotContext, "mv_unavailable"));
         return;
       }
-      menu.text(button.text, (ctx) =>
+      menu.text(label, (ctx) =>
         // 菜单插件回调 ctx 为 Context & MenuFlavor 交叉类型；运行实例的会话中间件
         // 先于菜单安装，真实回调必然携带 session —— 类型层面经 unknown 收窄
         startMenuVerifyFlow(ctx as unknown as BotContext, verify),
       );
       return;
     }
+    case "support": {
+      // v4.0.8 客服支持 / 用户反馈（工单）：发送客服支持消息（附「提交工单」「我的工单」内嵌按钮），
+      // 后续提交/列表/详情由 handlers/support.ts 的原生回调与输入处理器承接
+      menu.text(button.text, withGate(async (ctx) => {
+        const { clickedButtonText, openSupportMenu } = await import("@/bot/handlers/support");
+        await openSupportMenu(ctx as unknown as BotContext, clickedButtonText(ctx) || localizedButtonText((ctx as unknown as BotContext).locale, button));
+      }));
+      return;
+    }
     case "reply":
     default: {
-      menu.text(button.text, withGate(async (ctx) => {
-        const msgId = await sendContent(ctx, normalizeReplyContent(action));
+      menu.text(label, withGate(async (ctx) => {
+        // v4.0.8：附加了消息内嵌按钮时，按钮发出的这一条消息底部携带该内嵌按钮菜单
+        // （菜单已随菜单树注册，经 @grammyjs/menu 的 reply_markup 渲染器真实渲染）
+        const replyMarkup = replyMenuId ? menu.at(replyMenuId) : undefined;
+        const msgId = await sendContent(ctx, normalizeReplyContent(action), replyMarkup ? { replyMarkup } : {});
         if (msgId) {
           (ctx as unknown as BotContext).session.lastBotMessageId = msgId;
         }
@@ -306,9 +342,14 @@ function buildNodeMenu(
   nodeId: string,
   registry?: MenuCommandRegistry,
   gate?: { botId: bigint; panelRequired: boolean },
+  /** v4.0.8 附加内嵌按钮菜单的构建序号（同一棵菜单树内唯一） */
+  seq: { reply: number } = { reply: 0 },
 ): TGuardMenu {
   const menu = new TGuardMenu(nodeId);
   const children: TGuardMenu[] = [];
+  // v4.0.9 i18n：子菜单导航按钮文案按用户语言取值
+  const localizedLabel = (button: MenuButton) => (ctx: Context) =>
+    localizedButtonText((ctx as unknown as BotContext).locale, button);
   let firstRow = true;
   node.rows.forEach((row, rowIndex) => {
     if (!firstRow) menu.row();
@@ -319,8 +360,16 @@ function buildNodeMenu(
         // 因此必须先把本节点全部按钮（含 submenu 导航按钮）加完，最后统一 register 子菜单；
         // 子菜单内部同理递归构建完毕后才被 register
         const childId = childMenuId(nodeId, rowIndex, colIndex);
-        children.push(buildNodeMenu(button.submenu, childId, registry, gate));
-        menu.submenu(button.text, childId);
+        children.push(buildNodeMenu(button.submenu, childId, registry, gate, seq));
+        menu.submenu(localizedLabel(button), childId);
+        return;
+      }
+      if (hasInlineButtons(button.action) && button.action.inlineButtons) {
+        // v4.0.8 「发送一条消息」附加的内嵌按钮：作为子菜单注册进同一棵菜单树
+        // （点击其按钮由官方插件按菜单 id 路由），消息发送时经 reply_markup 携带
+        const childId = `${REPLY_MENU_PREFIX}${seq.reply++}`;
+        children.push(buildNodeMenu(button.action.inlineButtons, childId, registry, gate, seq));
+        appendButton(menu, button, nodeId, registry, gate, childId);
         return;
       }
       appendButton(menu, button, nodeId, registry, gate);
@@ -330,13 +379,48 @@ function buildNodeMenu(
   return menu;
 }
 
+/**
+ * v4.0.8 自定义键盘配置中全部「发送一条消息 + 附加内嵌按钮」的按钮：
+ * 按键盘树遍历顺序编号（与 KEYBOARD_REPLY_MENU_PREFIX 菜单 id 一一对应），
+ * 运行时按同一遍历顺序取回已注册菜单。
+ */
+export function collectKeyboardReplyButtons(
+  config: CustomKeyboardConfig | null | undefined,
+): { button: CustomKeyboardButton; menuId: string }[] {
+  const result: { button: CustomKeyboardButton; menuId: string }[] = [];
+  if (!config) return result;
+  const visit = (rows: CustomKeyboardRow[]): void => {
+    for (const row of rows) {
+      for (const button of row.buttons) {
+        if (button.action?.type === "reply" && hasInlineButtons(button.action)) {
+          result.push({ button, menuId: `${KEYBOARD_REPLY_MENU_PREFIX}${result.length}` });
+        }
+        if (button.submenu) visit(button.submenu.rows);
+      }
+    }
+  };
+  visit(config.root.rows);
+  return result;
+}
+
 /** 由菜单配置构建官方 @grammyjs/menu 实例树（根 id 固定为 tg:root） */
 export function buildBotMenu(
   config: BotMenuConfig,
   registry?: MenuCommandRegistry,
   gate?: { botId: bigint; panelRequired: boolean },
+  /** v4.0.8 自定义键盘按钮附加的内嵌按钮节点（随根菜单一并注册，使其按钮可被路由） */
+  keyboardReplyNodes: MenuNode[] = [],
 ): TGuardMenu {
-  return buildNodeMenu(config.root, MENU_ROOT_ID, registry, gate);
+  const seq = { reply: 0 };
+  const menu = buildNodeMenu(config.root, MENU_ROOT_ID, registry, gate, seq);
+  if (keyboardReplyNodes.length > 0) {
+    menu.register(
+      keyboardReplyNodes.map((node, index) =>
+        buildNodeMenu(node, `${KEYBOARD_REPLY_MENU_PREFIX}${index}`, registry, gate, seq),
+      ),
+    );
+  }
+  return menu;
 }
 
 /**
@@ -349,8 +433,9 @@ export function installBotMenu(
   config: BotMenuConfig,
   registry?: MenuCommandRegistry,
   gate?: { botId: bigint; panelRequired: boolean },
+  keyboardReplyNodes?: MenuNode[],
 ): TGuardMenu {
-  const menu = buildBotMenu(config, registry, gate);
+  const menu = buildBotMenu(config, registry, gate, keyboardReplyNodes);
   bot.use(menu);
   return menu;
 }
@@ -376,19 +461,31 @@ export async function renderMenuMarkup(
   return { inline_keyboard: await menu.renderMarkup(ctx) };
 }
 
-/** 发送按钮回复内容；返回最后一条消息 id（记录到 session.lastBotMessageId 供「清除上一条消息」使用） */
-async function sendContent(ctx: Context, content: MenuMessageContent): Promise<number | undefined> {
+/**
+ * 发送按钮回复内容；返回最后一条消息 id（记录到 session.lastBotMessageId 供「清除上一条消息」使用）。
+ * v4.0.8 options.replyMarkup：附在该条消息底部的消息内嵌按钮（@grammyjs/menu Menu 实例，
+ * 经插件 reply_markup 渲染器真实渲染）；相册消息无法携带内嵌按钮，按初始消息同一规则
+ * 在相册后补发一条携带按钮的消息。
+ */
+async function sendContent(
+  ctx: Context,
+  content: MenuMessageContent,
+  options: { replyMarkup?: Menu<Context> } = {},
+): Promise<number | undefined> {
   if (!ctx.chat) return undefined;
   const chatId = ctx.chat.id;
+  const replyMarkup = options.replyMarkup;
   if (content.type === "photo" && isHttpUrl(content.mediaUrl)) {
     const sent = await ctx.api.sendPhoto(chatId, content.mediaUrl, {
       caption: renderMenuTemplate(content.text, varsFromContext(ctx)) || undefined,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
     return sent.message_id;
   }
   if (content.type === "video" && isHttpUrl(content.mediaUrl)) {
     const sent = await ctx.api.sendVideo(chatId, content.mediaUrl, {
       caption: renderMenuTemplate(content.text, varsFromContext(ctx)) || undefined,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
     return sent.message_id;
   }
@@ -401,12 +498,16 @@ async function sendContent(ctx: Context, content: MenuMessageContent): Promise<n
         caption: renderMenuTemplate(item.caption, varsFromContext(ctx)) || undefined,
       })),
     );
+    if (replyMarkup) {
+      const keyboardMessage = await ctx.reply(botText(ctx as unknown as BotContext, "kb_album_buttons_hint"), { reply_markup: replyMarkup });
+      return keyboardMessage.message_id;
+    }
     return sent.at(-1)?.message_id;
   }
   const text = renderMenuTemplate(content.text, varsFromContext(ctx));
   // v2.1.14：文案为空时不发送空消息（保存时 validateMenuConfig 已拦截空文案，此处兜运行时旧数据）
   if (!text.trim()) return undefined;
-  const sent = await ctx.reply(text);
+  const sent = await ctx.reply(text, replyMarkup ? { reply_markup: replyMarkup } : undefined);
   return sent.message_id;
 }
 
@@ -472,6 +573,11 @@ export function validateMenuConfig(config: BotMenuConfig): MenuValidationResult 
           const childError = validateNode(button.submenu, depth + 1);
           if (childError) return childError;
         }
+        // v4.0.8 「发送一条消息」附加的内嵌按钮：按子菜单同一规则递归校验
+        if (hasInlineButtons(button.action) && button.action.inlineButtons) {
+          const attachedError = validateNode(button.action.inlineButtons, depth + 1);
+          if (attachedError) return `按钮「${button.text}」的消息内嵌按钮：${attachedError}`;
+        }
       }
     }
     return null;
@@ -529,12 +635,12 @@ export async function sendMenuMessage(
     );
     const keyboardMessage = await api.sendMessage(
       chatId,
-      options?.keyboardText?.trim() || "请使用下方按钮",
+      options?.keyboardText?.trim() || DEFAULT_TEXT_RESOLVER("kb_album_buttons_hint"),
       options?.replyMarkup ? { reply_markup: options.replyMarkup } : undefined,
     );
     return { messageId: keyboardMessage.message_id, keyboardOnAlbum: true };
   }
-  const sent = await api.sendMessage(chatId, content.text || "（未配置内容）", {
+  const sent = await api.sendMessage(chatId, content.text || DEFAULT_TEXT_RESOLVER("kb_content_empty"), {
     ...(options?.replyMarkup ? { reply_markup: options.replyMarkup } : {}),
   });
   return { messageId: sent.message_id, keyboardOnAlbum: false };

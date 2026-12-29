@@ -1,7 +1,6 @@
 import { InlineKeyboard, type Api } from "grammy";
 import type { BotContext } from "../context";
 import { codeQuestion } from "../verification-question";
-import { CODE_SELF_DEFAULT_PROMPT } from "../verification-prompt";
 import {
   getBot,
   getGroupSettings,
@@ -20,6 +19,8 @@ import { generateJoinCode } from "@/utils/crypto";
 import { htmlEscape, userMentionHTML } from "@/utils/html";
 import { muteUnverifiedMember } from "@/services/approval";
 import { evaluateSubmittedCode } from "@/services/verification-flow";
+import type { BotTextResolver } from "@/services/bot-messages";
+import { botText } from "./i18n";
 
 /**
  * 群内验证模式（v2.0.5）—— 群内验证消息与点选交互：
@@ -76,41 +77,25 @@ interface JoinPromptChat {
   title?: string;
 }
 
-/** 按验证方式组装群内提示正文（HTML，提及新成员并说明不可见性） */
+/** 按验证方式组装群内提示正文（HTML，提及新成员并说明不可见性；文案按语言取自注册表） */
 function buildGroupPromptHTML(
   method: string,
   user: JoinPromptUser,
   chatTitle: string,
   timeoutSeconds: number,
+  t: BotTextResolver,
 ): string {
   const minutes = Math.max(1, Math.round(timeoutSeconds / 60));
-  const mention = userMentionHTML(user);
-  const title = htmlEscape(chatTitle);
+  const vars = { mention: userMentionHTML(user), title: htmlEscape(chatTitle), minutes };
   switch (method) {
     case "captcha":
-      return (
-        `👋 欢迎 ${mention} 加入「${title}」！\n\n` +
-        `请在 ${minutes} 分钟内点击下方按钮完成人机验证，验证通过前你将无法发言。\n\n` +
-        "🔒 验证过程在验证页面完成，群里其他成员不可见。"
-      );
+      return t("join_group_prompt_captcha", vars);
     case "code_api":
-      return (
-        `👋 欢迎 ${mention} 加入「${title}」！\n\n` +
-        `请在 ${minutes} 分钟内点击下方按钮，在打开的页面中输入验证码完成验证，验证通过前你将无法发言。\n\n` +
-        "🔒 验证码在验证页面输入，群里其他成员不可见。"
-      );
+      return t("join_group_prompt_code_api", vars);
     case "code_self":
-      return (
-        `👋 欢迎 ${mention} 加入「${title}」！\n\n` +
-        `请在 ${minutes} 分钟内点击下方按钮，从 4 个候选验证码中点选正确的一项完成验证，验证通过前你将无法发言。\n\n` +
-        "🔒 点选结果仅机器人可见，群里其他成员不可见。"
-      );
+      return t("join_group_prompt_code_self", vars);
     default:
-      return (
-        `👋 欢迎 ${mention} 加入「${title}」！\n\n` +
-        `请在 ${minutes} 分钟内点击下方按钮完成验证，验证通过前你将无法发言。\n\n` +
-        "🔒 验证过程群里其他成员不可见。"
-      );
+      return t("join_group_prompt_default", vars);
   }
 }
 
@@ -148,23 +133,19 @@ function buildGroupReplyPromptHTML(
   user: JoinPromptUser,
   chatTitle: string,
   timeoutSeconds: number,
+  t: BotTextResolver,
 ): string {
   const minutes = Math.max(1, Math.round(timeoutSeconds / 60));
-  const mention = userMentionHTML(user);
-  const title = htmlEscape(chatTitle);
-  const promptText = htmlEscape(settings.promptText ?? CODE_SELF_DEFAULT_PROMPT);
-  const codeLine =
-    session.method === "code_self" && session.expectedCode
-      ? `\n\n您的入群验证码：<b>${htmlEscape(session.expectedCode)}</b>`
-      : "";
+  const promptText = htmlEscape(settings.promptText ?? t("group_prompt_default"));
+  const code = session.method === "code_self" && session.expectedCode ? htmlEscape(session.expectedCode) : "";
   return (
-    `👋 欢迎 ${mention} 加入「${title}」！\n\n` +
-    promptText +
-    codeLine +
-    "\n\n" +
-    `⏱ 验证码 ${minutes} 分钟内有效：输入框已自动定位到回复本消息，直接输入验证码发送即可。` +
-    "\n🧹 验证结束后机器人将自动删除本提示与验证码消息。" +
-    codeQuestion.messageSuffixHTML()
+    t("join_group_reply_prompt", {
+      mention: userMentionHTML(user),
+      title: htmlEscape(chatTitle),
+      prompt: promptText,
+      code,
+      minutes,
+    }) + codeQuestion.messageSuffixHTML()
   );
 }
 
@@ -214,12 +195,12 @@ export async function handleJoinPromptButton(
   const from = ctx.from;
   const chat = ctx.chat;
   if (!from || from.is_bot || !chat) {
-    await ctx.answerCallbackQuery({ text: "验证数据异常" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_data_error") });
     return;
   }
   const [, botIdRaw, rowRaw, colRaw] = data.split(":");
   if (!/^\d+$/.test(botIdRaw) || !/^\d+$/.test(rowRaw) || !/^\d+$/.test(colRaw)) {
-    await ctx.answerCallbackQuery({ text: "验证数据异常" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_data_error") });
     return;
   }
 
@@ -227,14 +208,14 @@ export async function handleJoinPromptButton(
   const session = await getPendingSessionForUserChat(BigInt(from.id), BigInt(chat.id));
   if (!session) {
     await ctx.answerCallbackQuery({
-      text: "这不是你的验证任务：请先申请加入群组，再点击按钮完成验证",
+      text: botText(ctx, "join_cb_not_your_task"),
       show_alert: true,
     });
     return;
   }
   if (session.method === "captcha") {
     await ctx.answerCallbackQuery({
-      text: "该验证为人机验证，请点击「开始验证」在验证网页完成",
+      text: botText(ctx, "join_cb_captcha_only"),
       show_alert: true,
     });
     return;
@@ -245,31 +226,29 @@ export async function handleJoinPromptButton(
   const button = config.root.rows[Number(rowRaw)]?.buttons[Number(colRaw)];
   const verify = button?.action.type === "verify" ? button.action.verify : undefined;
   if (!verify || !verify.method_id) {
-    await ctx.answerCallbackQuery({ text: "验证按钮配置异常，请联系管理员检查消息内嵌按钮配置" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_verify_button_misconfigured") });
     return;
   }
 
-  const inputHint = verify.input_hint_text?.trim() || "✍🏻 请在下方的输入框进行输入:";
-  const promptText = verify.prompt_text?.trim() || CODE_SELF_DEFAULT_PROMPT;
-  const codeLine =
-    session.method === "code_self" && session.expectedCode
-      ? `\n\n您的入群验证码：<b>${htmlEscape(session.expectedCode)}</b>`
-      : "";
+  const inputHint = verify.input_hint_text?.trim() || botText(ctx, "join_cb_input_hint_default");
+  const promptText = verify.prompt_text?.trim() || botText(ctx, "group_prompt_default");
+  const code = session.method === "code_self" && session.expectedCode ? htmlEscape(session.expectedCode) : "";
+  const codeLine = code ? `\n\n${botText(ctx, "code_line", { code })}` : "";
 
   if (verify.private_reply === true) {
     // 使用私聊回复：验证提示发到点击者私聊，用户在私聊对话中回复验证码。
     // 会话按 user id 定位（getPendingCodeContext），其他成员回复各自会话互不影响。
     const dmText =
       `${htmlEscape(inputHint)}\n\n${htmlEscape(promptText)}${codeLine}\n\n` +
-      "🔒 私聊对话中回复验证码完成验证，群内其他成员不可见。" +
+      botText(ctx, "join_cb_dm_notice") +
       codeQuestion.messageSuffixHTML();
     try {
       await ctx.api.sendMessage(from.id, dmText, {
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
-        reply_markup: { force_reply: true, input_field_placeholder: "输入验证码" },
+        reply_markup: { force_reply: true, input_field_placeholder: botText(ctx, "join_cb_dm_placeholder") },
       });
-      await ctx.answerCallbackQuery({ text: "已发送到你的私聊，请在私聊中回复验证码" });
+      await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_dm_sent") });
       console.log(
         `Join prompt button (private reply): user ${from.id} chat ${chat.id} session=${session.token.slice(0, 8)}...`,
       );
@@ -278,7 +257,7 @@ export async function handleJoinPromptButton(
         `Join prompt private DM failed: user ${from.id} chat ${chat.id} — ${error instanceof Error ? error.message : error}`,
       );
       await ctx.answerCallbackQuery({
-        text: "无法私聊你：请先私聊本机器人发送任意一句话（如 /start），再回来点击按钮",
+        text: botText(ctx, "join_cb_dm_unavailable"),
         show_alert: true,
       });
     }
@@ -288,10 +267,10 @@ export async function handleJoinPromptButton(
   // 群内直接回复验证码：force-reply 提示（回执/清理走 reply-input 既有语义）
   const groupText =
     `${htmlEscape(promptText)}${codeLine}\n\n` +
-    "⏱ 输入框已定位到回复本消息，直接输入验证码发送即可。" +
+    botText(ctx, "join_group_reply_hint") +
     codeQuestion.messageSuffixHTML();
   await codeQuestion.replyWithHTML(ctx, groupText);
-  await ctx.answerCallbackQuery({ text: "请在输入框回复验证码完成验证" });
+  await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_group_reply_hint") });
   console.log(
     `Join prompt button (group reply): user ${from.id} chat ${chat.id} session=${session.token.slice(0, 8)}...`,
   );
@@ -316,6 +295,8 @@ export async function muteAndSendGroupPrompt(
   settings: GroupSettingsRow | null,
   webAppBaseUrl: string,
   verifyButtonText: string,
+  /** v4.0.9 i18n：按新成员语言解析文案（调用方按更新上下文创建） */
+  t: BotTextResolver,
   custom?: JoinPromptCustomization,
 ): Promise<GroupPromptOutcome> {
   // v2.1.5 群内回复输码模式：不禁言（禁言成员无法在群内发言/回复输码）
@@ -361,31 +342,34 @@ export async function muteAndSendGroupPrompt(
       session,
       settings,
       user,
-      chat.title ?? "群组",
+      chat.title ?? t("join_default_group_title"),
       Math.max(30, Math.round((session.expiresAt.getTime() - Date.now()) / 1000)),
+      t,
     );
   } else if (session.method === "code_self" && session.expectedCode) {
     const choices = buildCodeSelfChoices(session.expectedCode);
     const keyboard = new InlineKeyboard();
     choices.forEach((choice, index) => {
-      keyboard.text(`🔐 ${choice}`, `${CODE_SELF_CALLBACK_PREFIX}${session.token}:${choice}`);
+      keyboard.text(t("join_code_choice_button", { code: choice }), `${CODE_SELF_CALLBACK_PREFIX}${session.token}:${choice}`);
       if (index % 2 === 1) keyboard.row();
     });
     replyMarkup = keyboard;
     html = buildGroupPromptHTML(
       session.method,
       user,
-      chat.title ?? "群组",
+      chat.title ?? t("join_default_group_title"),
       Math.max(30, Math.round((session.expiresAt.getTime() - Date.now()) / 1000)),
+      t,
     );
   } else {
     const verifyUrl = `${webAppBaseUrl.replace(/\/$/, "")}/verify?token=${session.token}`;
-    replyMarkup = new InlineKeyboard().url(verifyButtonText || "验证", verifyUrl);
+    replyMarkup = new InlineKeyboard().url(verifyButtonText || t("join_verify_button_default"), verifyUrl);
     html = buildGroupPromptHTML(
       session.method,
       user,
-      chat.title ?? "群组",
+      chat.title ?? t("join_default_group_title"),
       Math.max(30, Math.round((session.expiresAt.getTime() - Date.now()) / 1000)),
+      t,
     );
   }
 
@@ -426,7 +410,7 @@ export async function handleVerificationChoice(
   const [, token, choice] = data.split(":");
   const from = ctx.from;
   if (!from || from.is_bot || !token || !choice) {
-    await ctx.answerCallbackQuery({ text: "验证数据异常" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_data_error") });
     return;
   }
 
@@ -437,19 +421,19 @@ export async function handleVerificationChoice(
     session.captchaCompleted ||
     isSessionExpired(session)
   ) {
-    await ctx.answerCallbackQuery({ text: "⏰ 验证已失效，请重新申请加群" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_expired") });
     return;
   }
 
   // 防代点：只有会话本人点按有效（其他成员点击不消耗次数、不产生任何副作用）
   if (Number(session.userId) !== from.id) {
-    await ctx.answerCallbackQuery({ text: "这不是你的验证任务，无法代为点选" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_not_your_choice") });
     return;
   }
 
   const joinRequest = await getJoinRequestByToken(token);
   if (!joinRequest || joinRequest.status !== "pending") {
-    await ctx.answerCallbackQuery({ text: "⏰ 验证已失效，请重新申请加群" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_expired") });
     return;
   }
 
@@ -458,7 +442,7 @@ export async function handleVerificationChoice(
   // 显式配置被切换时旧会话失效要求重新申请
   // v3.0.3：改用与 bootstrap/验证网页同一实现（显式申请处理方式 group/dm 优先）
   if (resolveJoinVerifyChannel(settings, session.chatId, "direct") !== "group") {
-    await ctx.answerCallbackQuery({ text: "验证渠道已切换，请重新申请加群" });
+    await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_channel_changed") });
     return;
   }
 
@@ -469,6 +453,7 @@ export async function handleVerificationChoice(
     username: from.username ?? null,
     code: choice,
     preloaded: { session, joinRequest, settings },
+    t: ctx.t,
     texts: ctx.botTexts,
     textVars: {
       botName: ctx.me?.first_name ?? null,
@@ -479,29 +464,27 @@ export async function handleVerificationChoice(
 
   switch (result.outcome) {
     case "success":
-      await ctx.answerCallbackQuery({ text: "✅ 验证通过，欢迎加入！" });
+      await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_success") });
       break;
     case "failed_retry":
       await ctx.answerCallbackQuery({
-        text: `❌ 验证码错误，剩余 ${result.remaining ?? 0} 次机会`,
+        text: botText(ctx, "join_cb_wrong_code", { remaining: result.remaining ?? 0 }),
         show_alert: true,
       });
       break;
     case "failed_expired":
       // v2.0.7：直连用户踢出开关关闭时保留在群内 —— 文案与实际动作一致
       await ctx.answerCallbackQuery({
-        text: result.stayedInGroup
-          ? "❌ 尝试次数已用完，本次验证已失效（你仍保留在群组中）"
-          : "❌ 尝试次数已用完，你已被移出群组",
+        text: botText(ctx, result.stayedInGroup ? "join_cb_exhausted_stay" : "join_cb_exhausted_kicked"),
         show_alert: true,
       });
       break;
     case "network_error":
-      await ctx.answerCallbackQuery({ text: "🌐 网络波动，本次未消耗次数，请稍后再试" });
+      await ctx.answerCallbackQuery({ text: botText(ctx, "join_cb_network_error") });
       break;
     default:
       await ctx.answerCallbackQuery({
-        text: result.replyText || "验证状态异常，请重新申请加群",
+        text: result.replyText || botText(ctx, "join_cb_state_error"),
       });
   }
   console.log(

@@ -12,9 +12,7 @@ import {
 } from "@/services/verification-flow";
 import { autoApproveUser, kickUnverifiedMember } from "@/services/approval";
 import { isGroupReplyInputMode } from "./group-verification";
-
-/** 网络波动、服务端即将重试时立即私聊发送给用户的提示文案 */
-const NETWORK_RETRY_NOTICE = "🌐 网络波动，正在重试...";
+import { botText, requireBotText } from "./i18n";
 
 /** 群内回复输码模式：失败重试类群内回执的自动删除延时（毫秒） */
 const GROUP_REPLY_TRANSIENT_DELETE_MS = 8000;
@@ -104,7 +102,7 @@ async function deliverGroupReplyModeResult(
   }
 
   // 非成功：群内回执（回复用户验证码消息，定位明确）+ 定时清理
-  const text = result.replyText || "验证状态异常，请重新申请加群";
+  const text = result.replyText || botText(ctx, "code_state_error");
   let feedbackId: number | undefined;
   try {
     const feedback = await ctx.api.sendMessage(chatId, text, {
@@ -143,11 +141,13 @@ async function sendReapplyJoinButton(
       creates_join_request: true,
       name: "TGuard 加群验证",
     });
+    const text = botText(ctx, "code_reapply_message");
+    const button = botText(ctx, "join_reapply_button");
     await ctx.api.sendMessage(
       userId,
-      "本次验证已失效，请点击下方按钮重新申请加群。",
+      text.trim() ? text : "\u200b",
       {
-        reply_markup: new InlineKeyboard().url("🔄 申请加群", invite.invite_link),
+        reply_markup: new InlineKeyboard().url(button, invite.invite_link),
       },
     );
     console.log(`Re-apply join button sent to user ${userId} for chat ${chatId}`);
@@ -230,6 +230,7 @@ export async function processCodeAnswer(
     preloaded: preloaded ?? undefined,
     eventApi: ctx.api,
     notificationChatId: replyChatId,
+    t: ctx.t,
     texts: ctx.botTexts,
     textVars: {
       botName: ctx.me?.first_name ?? null,
@@ -237,7 +238,8 @@ export async function processCodeAnswer(
       chatTitle: ctx.chat && "title" in ctx.chat ? (ctx.chat.title ?? null) : null,
     },
     onNetworkRetry: async () => {
-      await ctx.api.sendMessage(replyChatId, NETWORK_RETRY_NOTICE);
+      const retry = botText(ctx, "code_network_retry");
+      if (retry.trim()) await ctx.api.sendMessage(replyChatId, retry);
     },
   });
 
@@ -292,10 +294,7 @@ export async function processCodeAnswer(
       // 也不再附「申请加群」按钮：用户仍在群内，无需重新申请）。
       if (result.stayedInGroup) {
         try {
-          await ctx.api.sendMessage(
-            replyChatId,
-            "本次验证已失效，你仍保留在群组中，无需重新申请。",
-          );
+          await ctx.api.sendMessage(replyChatId, botText(ctx, "code_stay_in_group"));
           console.log(
             `Direct-join user ${from.id} (chat ${result.reapplyChatId}) failed verification — ` +
               "kick_direct_joins disabled, stays in group",
@@ -327,11 +326,9 @@ export async function processCodeAnswer(
           });
           await ctx.api.sendMessage(
             replyChatId,
-            kicked
-              ? "本次验证已失效，你已被移出群组。请点击下方按钮重新申请加群。"
-              : "本次验证已失效，请点击下方按钮重新申请加群。",
+            botText(ctx, kicked ? "code_reapply_after_kick" : "code_reapply_message"),
             {
-              reply_markup: new InlineKeyboard().url("🔄 申请加群", invite.invite_link),
+              reply_markup: new InlineKeyboard().url(botText(ctx, "join_reapply_button"), invite.invite_link),
             },
           );
           console.log(
@@ -424,12 +421,13 @@ async function handleCodeInputInternal(
         latest.session.token,
         ctx.api,
         replyChatId,
+        requireBotText(ctx),
       );
       await ctx.api.sendMessage(
         replyChatId,
         approval.success
-          ? "✅ 验证已完成，入群申请已恢复审批。"
-          : `⚠️ 验证已通过，但恢复审批失败：${approval.error ?? "请联系管理员处理"}`,
+          ? botText(ctx, "code_resumed_ok")
+          : botText(ctx, "code_resume_failed", { error: approval.error ?? botText(ctx, "code_resume_failed_default_error") }),
       );
       return;
     }
@@ -444,13 +442,9 @@ async function handleCodeInputInternal(
         new Date(latest.session.expiresAt).getTime() <= Date.now();
       let notice: string | null = null;
       if (latest.joinRequest.status === "rejected") {
-        notice =
-          "❌ 本次验证已失效（验证码错误次数达到上限或被管理员拒绝），入群申请已被取消。\n\n" +
-          "请重新提交加群申请发起新的验证；如需帮助请联系群管理员。";
+        notice = botText(ctx, "code_stale_rejected");
       } else if (sessionExpired) {
-        notice =
-          "⏳ 本次验证会话已超时失效，验证码不再接受提交。\n\n" +
-          "请重新提交加群申请获取新的验证会话；如需帮助请联系群管理员。";
+        notice = botText(ctx, "code_stale_expired");
       }
       if (notice) {
         console.log(
@@ -498,10 +492,7 @@ async function handleCodeInputInternal(
     );
     const replyChatId = ctx.chat?.type === "private" ? ctx.chat.id : from.id;
     try {
-      await ctx.api.sendMessage(
-        replyChatId,
-        "⚠️ 验证服务暂时异常，本次没有确认验证结果。请稍后重新发送验证码；如果持续出现，请联系管理员。",
-      );
+      await ctx.api.sendMessage(replyChatId, botText(ctx, "code_service_error"));
     } catch (notifyError) {
       console.error(`[code-input] failed to notify user ${from.id} after verification error:`, notifyError);
     }
@@ -530,10 +521,7 @@ export async function handleCodeInput(
     if (from && !from.is_bot && message?.text && !message.text.startsWith("/")) {
       const replyChatId = ctx.chat?.type === "private" ? ctx.chat.id : from.id;
       try {
-        await ctx.api.sendMessage(
-          replyChatId,
-          "⚠️ 验证服务暂时异常，本次没有确认验证结果。请稍后重新发送验证码；如果持续出现，请联系管理员。",
-        );
+        await ctx.api.sendMessage(replyChatId, botText(ctx, "code_service_error"));
       } catch (notifyError) {
         console.error(`[code-input] fallback notification failed for user ${from.id}:`, notifyError);
       }

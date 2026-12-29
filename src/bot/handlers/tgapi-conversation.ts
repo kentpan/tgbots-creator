@@ -1,4 +1,4 @@
-import { type Bot, type MiddlewareFn } from "grammy";
+import { type Bot, type Context, type MiddlewareFn } from "grammy";
 import type { InlineKeyboardMarkup } from "grammy/types";
 import { buildConversationStorage, type StorageAdapterLike } from "../session-storage";
 import {
@@ -26,20 +26,25 @@ import { TGAPI_APP_PLATFORMS } from "@/services/tgapi-config";
 import {
   isValidTgApiPlatformValue,
   renderMenuTemplate,
-  TGAPI_PLATFORM_LABELS,
   varsFromContext,
   type MenuButtonAction,
   type MenuTgApiResponse,
 } from "@/services/menu-config";
 import {
   deriveTgApiShortName,
-  detectTgApiLang,
+  negotiateTgApiLang,
   renderTgApiTextTemplate,
   resolveTgApiTexts,
-  TGAPI_SYSTEM_TEXTS,
+  resolveTgApiSystemTexts,
+  tgApiPlatformLabels,
   type TgApiBotConfig,
   type TgApiLang,
 } from "@/services/tgapi-config";
+import {
+  renderBotTextTemplate,
+  resolveBotText,
+  type BotTextSource,
+} from "@/services/bot-messages";
 import { resolveTgApiLanguageValue } from "@/services/tgapi-language";
 import type { TgOrgScrapeResult } from "@/services/my-telegram-org";
 import {
@@ -69,10 +74,22 @@ import {
 } from "../tgapi-gate";
 import { ensureGateUnlocked } from "@/bot/composers/gate";
 import { startMenuVerifyFlow } from "@/bot/handlers/menu-verify";
+import { openSupportMenu } from "@/bot/handlers/support";
 import { findKeyboardButtonByText, findKeyboardParentRowsByText } from "@/services/custom-keyboard";
 import type { Keyboard as KeyboardMarkup } from "grammy";
 import type { BotFeatureConfig } from "@/services/bot-feature-config";
-import type { MenuCommandRegistry } from "@/services/bot-menu";
+import { collectKeyboardReplyButtons, type MenuCommandRegistry } from "@/services/bot-menu";
+import { hasInlineButtons } from "@/services/menu-config";
+
+/** v4.0.9：发送一条可配置文案；文案置空 = 不发送（返回 undefined，调用方按需处理） */
+async function sayText(
+  target: { reply: (text: string, other?: Parameters<Context["reply"]>[1]) => ReturnType<Context["reply"]> },
+  text: string,
+  other?: Parameters<Context["reply"]>[1],
+): Promise<ReturnType<Context["reply"]> | undefined> {
+  if (!text.trim()) return undefined;
+  return target.reply(text, other);
+}
 
 /**
  * TGAPI 申请机器人 · 自定义键盘对话流程（v2.2.2；v2.2.7 入口门禁）：
@@ -185,6 +202,8 @@ export interface TgApiConversationDeps {
   registry?: MenuCommandRegistry;
   /** v2.3 机器人功能配置（键盘按钮「门禁解锁」/键盘面板门禁开关前置校验） */
   feature?: BotFeatureConfig;
+  /** v4.0.9 机器人共享文案源（键盘按钮「指令不可用/链接不可用/内容为空」等提示按语言取值） */
+  textSource: BotTextSource;
 }
 
 /** 子流程返回状态：done=回主键盘继续 / restart=整体重来（等价 /start） */
@@ -266,25 +285,14 @@ export async function registerTgApiConversation(bot: Bot<BotContext>, deps: TgAp
       return;
     }
     if (chatType === "group" || chatType === "supergroup") {
-      const lang = detectTgApiLang(ctx.from?.language_code);
+      const lang = negotiateTgApiLang(deps.cfg, ctx.session.tgapiLang, ctx.from?.language_code);
       const username = bot.isInited() ? bot.botInfo.username : (await bot.api.getMe()).username;
-      await ctx.reply(
-        lang === "zh"
-          ? "🗝 请在私聊中完成：点击下方按钮打开与我的私聊，发送 /start 开始。"
-          : "🗝 Please continue in a private chat: tap the button below, then send /start.",
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: lang === "zh" ? "🗝 打开私聊" : "🗝 Open private chat",
-                  url: `https://t.me/${username}`,
-                },
-              ],
-            ],
-          },
+      const groupTexts = resolveTgApiTexts(deps.cfg, lang);
+      await sayText(ctx, groupTexts.groupStartHint, {
+        reply_markup: {
+          inline_keyboard: [[{ text: groupTexts.openChatButton, url: `https://t.me/${username}` }]],
         },
-      );
+      });
     }
   });
 
@@ -301,23 +309,19 @@ export async function registerTgApiConversation(bot: Bot<BotContext>, deps: TgAp
   // 对话激活时 callback 由对话内 wait() 消费，本处理器不触发（不双响应）。
   bot.callbackQuery(TGAPI_GATE_CALLBACK, async (ctx) => {
     if (!ctx.from || ctx.from.is_bot) return;
-    const lang = detectTgApiLang(ctx.from.language_code);
+    const lang = negotiateTgApiLang(deps.cfg, ctx.session.tgapiLang, ctx.from.language_code);
     if (ctx.chat?.type !== "private") {
       await ctx.answerCallbackQuery().catch(() => undefined);
       return;
     }
     const unlocked = await getTgApiUnlock(deps.botId, BigInt(ctx.from.id));
     await ctx.answerCallbackQuery({
-      text: unlocked
-        ? lang === "zh"
-          ? "已完成授权认证"
-          : "Already authorized"
-        : undefined,
+      text: unlocked ? resolveTgApiTexts(deps.cfg, lang).alreadyAuthorized : undefined,
     }).catch(() => undefined);
     if (unlocked) {
-      await ctx.reply(resolveTgApiTexts(deps.cfg, lang).start, {
+      await sayText(ctx, resolveTgApiTexts(deps.cfg, lang).start, {
         parse_mode: "HTML",
-        reply_markup: renderCustomKeyboardMarkup(deps.keyboard),
+        reply_markup: renderCustomKeyboardMarkup(deps.keyboard, lang),
       });
       return;
     }
@@ -344,16 +348,16 @@ async function tgapiMainFlow(
   const chatId = ctx.chat.id;
   const userId = BigInt(from.id);
 
-  const langOf = (target: {
-    session?: { tgapiLang?: "zh" | "en" };
+  // wait() 返回的上下文不含 session：会话语言偏好经真实会话（external）读取后参与协商
+  //（会话偏好 → language_code → 英文），与机器人 i18n 中间件同一协商器。
+  const langOf = async (target: {
     from?: { language_code?: string } | null;
-  }): TgApiLang => {
-    const remembered = target.session?.tgapiLang;
-    if (remembered === "zh" || remembered === "en") return remembered;
-    return detectTgApiLang(target.from?.language_code);
+  }): Promise<TgApiLang> => {
+    const remembered = await conversation.external((outside) => outside.session.tgapiLang);
+    return negotiateTgApiLang(cfg, remembered, target.from?.language_code);
   };
-  let lang = langOf(ctx);
-  const sys = (): typeof TGAPI_SYSTEM_TEXTS[TgApiLang] => TGAPI_SYSTEM_TEXTS[lang];
+  let lang = await langOf(ctx);
+  const sys = () => resolveTgApiSystemTexts(cfg, lang);
   const texts = () => resolveTgApiTexts(cfg, lang);
 
   /**
@@ -373,8 +377,11 @@ async function tgapiMainFlow(
     await conversation.external(() => clearTgApiGateBanFails(gateDeps, userId));
   };
 
-  /** 主键盘 markup（常驻键盘；设置类确认/创建结果收尾随本键盘一并重新显示） */
-  const mainMarkup = renderCustomKeyboardMarkup(keyboard);
+  /** 主键盘 markup（常驻键盘；设置类确认/创建结果收尾随本键盘一并重新显示；按钮文案按当前语言渲染） */
+  const mainMarkup = (): KeyboardMarkup => renderCustomKeyboardMarkup(keyboard, lang);
+
+  /** v4.0.8 键盘按钮「发送一条消息」附加的内嵌按钮：按键盘树遍历序号取回实例菜单树中已注册的菜单 */
+  const keyboardReplyButtons = collectKeyboardReplyButtons(keyboard);
 
   /** 键盘按钮文本 → 按钮配置（点击键盘按钮 = 发送按钮文本） */
   const buttonByText = new Map<string, CustomKeyboardButton>();
@@ -427,11 +434,11 @@ async function tgapiMainFlow(
 
   /** 发送主键盘消息（start 文案 + 常驻主键盘） */
   const sendMenu = async (target: FlowCtx): Promise<void> => {
-    const sent = await target.reply(texts().start, {
+    const sent = await sayText(target, texts().start, {
       parse_mode: "HTML",
-      reply_markup: mainMarkup,
+      reply_markup: mainMarkup(),
     });
-    await trackBotMessage(sent.message_id);
+    await trackBotMessage(sent?.message_id);
   };
 
   /**
@@ -456,45 +463,56 @@ async function tgapiMainFlow(
           await runner(evt as unknown as BotContext);
           return;
         }
-        const warn = await evt.reply(
-          `⚠️ 指令 /${target || "（未指定）"} 暂不可用，请稍后重试。`,
-        );
-        await trackBotMessage(warn.message_id);
+        const warn = await sayText(evt, sharedText("kb_command_unavailable", {
+            command: target || sharedText("kb_command_unspecified"),
+          }));
+        await trackBotMessage(warn?.message_id);
         return;
       }
       case "reply": {
         const raw = action.content?.text || action.text || "";
-        const sent = await evt.reply(
-          renderMenuTemplate(raw, varsFromContext(evt)) || "（未配置回复内容）",
-          { ...(backMarkup ? { reply_markup: backMarkup } : {}) },
-        );
-        await trackBotMessage(sent.message_id);
+        // v4.0.8：按钮附加了消息内嵌按钮时，该条消息底部携带内嵌按钮（菜单实例取自实例菜单树，
+        // 与内联按钮/url 动作同一规则：携带 InlineKeyboard 的消息不再附带返回键盘）
+        let inlineMenu: BotContext["botMenu"];
+        if (hasInlineButtons(action) && button) {
+          const entry = keyboardReplyButtons.find((item) => item.button === button);
+          inlineMenu = entry ? (evt as unknown as BotContext).botMenu?.at(entry.menuId) : undefined;
+          if (!inlineMenu) {
+            console.error(
+              `[tgapi] bot #${String(botId)} 键盘按钮「${button.text}」附加的消息内嵌按钮菜单未注册（menuId=${entry?.menuId ?? "未找到"}）`,
+            );
+          }
+        }
+        const sent = await sayText(evt, renderMenuTemplate(raw, varsFromContext(evt)) || sharedText("kb_content_empty"), inlineMenu
+            ? { reply_markup: inlineMenu }
+            : { ...(backMarkup ? { reply_markup: backMarkup } : {}) },);
+        await trackBotMessage(sent?.message_id);
         return;
       }
       case "url": {
         const url = (action.url ?? "").trim();
         if (!/^https?:\/\//.test(url) || !chatId) {
-          await evt.reply("⚠️ 该按钮链接地址暂不可用，请稍后重试。");
+          await sayText(evt, sharedText("kb_url_invalid"));
           return;
         }
         await evt.api.sendMessage(chatId, action.text || label, {
           reply_markup: { inline_keyboard: [[{ text: label, url }]] },
-        }).then((sent) => trackBotMessage(sent.message_id));
+        }).then((sent) => trackBotMessage(sent?.message_id));
         return;
       }
       case "web_app": {
         const url = (action.url ?? "").trim();
         if (!/^https:\/\//.test(url) || !chatId) {
-          await evt.reply("⚠️ 该按钮暂不可用，请稍后重试。");
+          await sayText(evt, sharedText("kb_button_unavailable"));
           return;
         }
         if (evt.chat?.type === "private") {
           await evt.api.sendMessage(chatId, action.text || label, {
             reply_markup: { inline_keyboard: [[{ text: label, web_app: { url } }]] },
-          }).then((sent) => trackBotMessage(sent.message_id));
+          }).then((sent) => trackBotMessage(sent?.message_id));
         } else {
           await evt.api.sendMessage(chatId, `${action.text || label}\n${url}`)
-            .then((sent) => trackBotMessage(sent.message_id));
+            .then((sent) => trackBotMessage(sent?.message_id));
         }
         return;
       }
@@ -512,7 +530,7 @@ async function tgapiMainFlow(
             : { text: label, switch_inline_query_current_chat: query };
         await evt.api.sendMessage(chatId, action.text || label, {
           reply_markup: { inline_keyboard: [[inlineButton]] },
-        }).then((sent) => trackBotMessage(sent.message_id));
+        }).then((sent) => trackBotMessage(sent?.message_id));
         return;
       }
       case "submenu": {
@@ -522,8 +540,8 @@ async function tgapiMainFlow(
           root: { rows: button.submenu.rows },
         };
         await evt.api.sendMessage(chatId, action.text || label, {
-          reply_markup: renderCustomKeyboardMarkup(submenuConfig),
-        }).then((sent) => trackBotMessage(sent.message_id));
+          reply_markup: renderCustomKeyboardMarkup(submenuConfig, lang),
+        }).then((sent) => trackBotMessage(sent?.message_id));
         return;
       }
       case "back": {
@@ -534,8 +552,8 @@ async function tgapiMainFlow(
           root: { rows: parentRows },
         };
         await evt.api.sendMessage(chatId, action.text || label, {
-          reply_markup: renderCustomKeyboardMarkup(parentConfig),
-        }).then((sent) => trackBotMessage(sent.message_id));
+          reply_markup: renderCustomKeyboardMarkup(parentConfig, lang),
+        }).then((sent) => trackBotMessage(sent?.message_id));
         return;
       }
       default:
@@ -569,11 +587,18 @@ async function tgapiMainFlow(
     }
   };
 
+  /** v4.0.9 共享文案（机器人管理「菜单和键盘」中配置的键盘提示等）：按当前语言取值，置空 = 不发送 */
+  const sharedText = (key: string, vars: Record<string, unknown> = {}): string =>
+    renderBotTextTemplate(resolveBotText(deps.textSource, key, lang), vars);
+
   /** 子菜单按钮动作的父键盘 markup（按钮位于根层时 undefined；backAfterAction 经响应消息携带） */
   const parentMarkupFor = (text: string): KeyboardMarkup | undefined => {
     const found = findKeyboardButtonByText(keyboard, text);
     if (!found || found.parentRows === keyboard.root.rows) return undefined;
-    return renderCustomKeyboardMarkup({ options: keyboard.options, root: { rows: found.parentRows } });
+    return renderCustomKeyboardMarkup(
+      { options: keyboard.options, root: { rows: found.parentRows } },
+      lang,
+    );
   };
 
   /** 按按钮 action 里的槽位渲染模板消息（{{变量}} 按真实上下文解析；模板与回落都为空时不发送） */
@@ -586,10 +611,10 @@ async function tgapiMainFlow(
   ): Promise<void> => {
     const raw = slotText(template, lang) || fallback;
     if (!raw.trim()) return;
-    const sent = await target.reply(renderMenuTemplate(raw, { ...varsFromContext(target), ...extraVars }), {
+    const sent = await sayText(target, renderMenuTemplate(raw, { ...varsFromContext(target), ...extraVars }), {
       ...(markup ? { reply_markup: markup } : {}),
     });
-    await trackBotMessage(sent.message_id);
+    await trackBotMessage(sent?.message_id);
   };
 
   // ---------------------------------------------------------------------------
@@ -614,15 +639,15 @@ async function tgapiMainFlow(
   ): Promise<"done" | "retry" | "banned"> => {
     const check = await conversation.external(() => checkTgApiGateMethod(gateDeps));
     if (check.kind === "method-missing") {
-      await evt.reply(sys().methodMissing);
+      await sayText(evt, sys().methodMissing);
       return "retry";
     }
     if (check.kind === "method-unavailable") {
-      await evt.reply(sys().methodUnavailable);
+      await sayText(evt, sys().methodUnavailable);
       return "retry";
     }
     if (check.kind === "method-config-invalid") {
-      await evt.reply(sys().methodConfigInvalid);
+      await sayText(evt, sys().methodConfigInvalid);
       return "retry";
     }
     const result = await conversation.external(() =>
@@ -632,7 +657,7 @@ async function tgapiMainFlow(
         { userId, username: from.username ?? null, code },
         {
           onNetworkRetry: async () => {
-            await evt.reply(sys().networkRetry);
+            await sayText(evt, sys().networkRetry);
           },
         },
       ),
@@ -640,23 +665,21 @@ async function tgapiMainFlow(
     if (!result.ok) {
       if (result.networkError) {
         // 网络故障不计入用户尝试次数（外部核验语义保证未到达服务端）
-        await evt.reply(
-          `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys().unlockNetworkRetry}`,
-        );
+        await sayText(evt, `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys().unlockNetworkRetry}`);
         return "retry";
       }
       // v4.0.6 风控硬控：核验失败计入连续失败数，3 次 → 封禁 30 分钟
       const banned = await conversation.external(() =>
         recordTgApiGateFailAndBan(gateDeps, userId, from.username ?? null),
       );
-      await evt.reply(banned ? sys().gateBanTriggered : result.message);
+      await sayText(evt, banned ? sys().gateBanTriggered : result.message);
       return banned ? "banned" : "retry";
     }
     const persisted = await conversation.external(() =>
       persistTgApiUnlock(gateDeps, userId, from.username ?? null, "captcha"),
     );
     if (!persisted) {
-      await evt.reply(sys().unlockPersistFail);
+      await sayText(evt, sys().unlockPersistFail);
       return "retry";
     }
     // 解锁成功：清除风控连续失败累计
@@ -670,32 +693,32 @@ async function tgapiMainFlow(
     // 同时重置验证失败计数（风控中的用户除外）。
     const exitGate = async (target: FlowCtx): Promise<StepResult> => {
       await resetGateFailCount();
-      await target.reply(sys().cancelled, { reply_markup: { remove_keyboard: true } });
+      await sayText(target, sys().cancelled, { reply_markup: { remove_keyboard: true } });
       return "restart";
     };
     if (cfg.unlockMode === "captcha") {
       // v4.0.6 风控硬控：封禁中的用户不进入验证流程（/start 可重入；到期懒判定放行）
       const ban = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
       if (ban.banned) {
-        await entry.reply(sys().gateBanActive(ban.remainingMinutes));
+        await sayText(entry, sys().gateBanActive(ban.remainingMinutes));
         while (true) {
           const evt = await conversation.wait();
-          lang = langOf(evt);
+          lang = await langOf(evt);
           if (isExit(evt)) return await exitGate(evt);
           const stillBanned = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
           if (!stillBanned.banned) {
             // 封禁到期（懒判定已改写 expired）：回落正常验证流程
             break;
           }
-          await evt.reply(sys().gateBanActive(stillBanned.remainingMinutes));
+          await sayText(evt, sys().gateBanActive(stillBanned.remainingMinutes));
         }
       }
     }
-    await entry.reply(texts().unlockPrompt, { reply_markup: gateMarkup });
+    await sayText(entry, texts().unlockPrompt, { reply_markup: gateMarkup });
     if (cfg.unlockMode === "captcha") {
       while (true) {
         const evt = await conversation.wait();
-        lang = langOf(evt);
+        lang = await langOf(evt);
         // 「取消」绝不当验证码核验（不消耗外部核验次数、不计风控失败）
         if (isExit(evt)) return await exitGate(evt);
         // 每次受理验证码前先过风控（封禁中不接受验证码输入）。
@@ -704,19 +727,19 @@ async function tgapiMainFlow(
         // 表现为风控提示刷屏 + 请求超时无响应。
         const ban = await conversation.external(() => checkTgApiGateBan(gateDeps, userId));
         if (ban.banned) {
-          await evt.reply(sys().gateBanActive(ban.remainingMinutes));
+          await sayText(evt, sys().gateBanActive(ban.remainingMinutes));
           continue;
         }
         if (evt.callbackQuery?.data === TGAPI_GATE_CALLBACK) {
           await evt.answerCallbackQuery().catch(() => undefined);
           // 点击验证按钮 → 输码提示（下一条文本即验证码）
-          await evt.reply(texts().unlockCodePrompt);
+          await sayText(evt, texts().unlockCodePrompt);
           continue;
         }
         const code = evt.msg?.text?.trim() ?? "";
         if (!code) {
           // 非文本更新（联系人/图片等）：重发输码提示
-          await evt.reply(texts().unlockCodePrompt);
+          await sayText(evt, texts().unlockCodePrompt);
           continue;
         }
         // 宽松通道：任意文本直接作为解锁验证码核验（与内嵌按钮模式一致）
@@ -731,11 +754,11 @@ async function tgapiMainFlow(
     // stars 模式：点击按钮 → 发票在对话内发送，支付回调由对话受理（pre_checkout 必须应答）
     while (true) {
       const evt = await conversation.wait();
-      lang = langOf(evt);
+      lang = await langOf(evt);
       if (isExit(evt)) return await exitGate(evt);
       if (evt.callbackQuery?.data !== TGAPI_GATE_CALLBACK) {
         // 未点击验证按钮：重发门禁消息（stars 解锁以按钮进入发票支付为唯一入口）
-        await evt.reply(texts().unlockPrompt, { reply_markup: gateMarkup });
+        await sayText(evt, texts().unlockPrompt, { reply_markup: gateMarkup });
         continue;
       }
       await evt.answerCallbackQuery().catch(() => undefined);
@@ -743,23 +766,23 @@ async function tgapiMainFlow(
         const sent = await conversation.external(() => sendTgApiStarsInvoice(gateDeps, ctx.api, chatId));
         if (sent === "not-configured") {
           // 金额未配置：绝不放行也绝不解锁（等待 /start 重入或管理员补配置）
-          await ctx.reply(sys().starsNotConfigured);
+          await sayText(ctx, sys().starsNotConfigured);
           while (true) {
             const idle = await conversation.wait();
-            lang = langOf(idle);
+            lang = await langOf(idle);
             if (isExit(idle)) return await exitGate(idle);
-            await idle.reply(sys().starsNotConfigured);
+            await sayText(idle, sys().starsNotConfigured);
           }
         }
-        await ctx.reply(sys().starsInvoiceHint(String(cfg.starsAmount ?? 0)));
+        await sayText(ctx, sys().starsInvoiceHint(String(cfg.starsAmount ?? 0)));
         while (true) {
           const pay = await conversation.wait();
-          lang = langOf(pay);
+          lang = await langOf(pay);
           if (pay.preCheckoutQuery) {
             if (pay.preCheckoutQuery.invoice_payload === `tgapi_unlock:${botId}`) {
               await pay.answerPreCheckoutQuery(true);
             } else {
-              await pay.answerPreCheckoutQuery(false, { error_message: "无效的支付请求" });
+              await pay.answerPreCheckoutQuery(false, { error_message: texts().paymentInvalid });
             }
             continue;
           }
@@ -768,13 +791,13 @@ async function tgapiMainFlow(
               persistTgApiUnlock(gateDeps, userId, from.username ?? null, "stars"),
             );
             if (!persisted) {
-              await pay.reply(sys().unlockPersistFail);
+              await sayText(pay, sys().unlockPersistFail);
               continue;
             }
             return "done";
           }
           if (isExit(pay)) return await exitGate(pay);
-          await pay.reply(sys().starsInvoicePending);
+          await sayText(pay, sys().starsInvoicePending);
         }
       }
     }
@@ -821,28 +844,32 @@ async function tgapiMainFlow(
     let phone = "";
     let phoneAttempts = 0;
     let sentCodeOk: Awaited<ReturnType<typeof requestTgCodeGetRandomHashSafe>> | null = null;
-    const phoneExhaustedText =
-      `${texts().invalidPhoneFormat}\n\n已连续 3 次手机号格式错误，请发送 /start 重新开始。`;
     while (!phone) {
-      await entry.reply(texts().askPhone, {
+      await sayText(entry, texts().askPhone, {
         parse_mode: "HTML",
         reply_markup: requestContactKeyboard(texts().shareContactLabel, texts().cancelLabel),
       });
       let candidate: string | null = null;
       while (true) {
         const evt = await conversation.wait();
-        lang = langOf(evt);
+        lang = await langOf(evt);
         // 「取消」= 重置：回主键盘（runCreateFlow 的 restart 分支已置 showMenu）
         if (isExit(evt)) return "restart";
         const contactPhone = evt.msg?.contact?.phone_number ?? null;
         candidate = extractPhoneNumber(evt.msg?.text ?? "", evt.msg?.entities, contactPhone);
         if (candidate) break;
         phoneAttempts += 1;
+        // v4.0.9：文案置空 = 不发送（次数照常累计）
         if (phoneAttempts >= 3) {
-          await evt.reply(phoneExhaustedText, { parse_mode: "HTML" });
+          const exhaustedText = renderMenuTemplate(texts().phoneFormatExhausted, {
+            text: texts().invalidPhoneFormat,
+          });
+          if (exhaustedText.trim()) await sayText(evt, exhaustedText, { parse_mode: "HTML" });
           return "done";
         }
-        await evt.reply(texts().invalidPhoneFormat, { parse_mode: "HTML" });
+        if (texts().invalidPhoneFormat.trim()) {
+          await sayText(evt, texts().invalidPhoneFormat, { parse_mode: "HTML" });
+        }
       }
       phone = candidate;
 
@@ -854,18 +881,19 @@ async function tgapiMainFlow(
           phoneAttempts += 1;
           phone = "";
           if (phoneAttempts >= 3) {
-            await ctx.reply(phoneExhaustedText, { parse_mode: "HTML" });
+            const exhaustedText = renderMenuTemplate(texts().phoneFormatExhausted, {
+              text: texts().invalidPhoneFormat,
+            });
+            if (exhaustedText.trim()) await sayText(ctx, exhaustedText, { parse_mode: "HTML" });
             return "done";
           }
           continue;
         }
-        await ctx.reply(
-          kind === "busy"
+        await sayText(ctx, kind === "busy"
             ? sys().serverBusy
             : kind === "rate-limited"
               ? sys().requestCodeRejected24h
-              : sys().requestLoginCodeFail(),
-        );
+              : sys().requestLoginCodeFail());
         await sendMenu(ctx);
         return "done";
       }
@@ -880,12 +908,12 @@ async function tgapiMainFlow(
             appHash: a.apiHash,
           });
         });
-        await entry.reply(buildAlreadyAppliedHTML(a.phone, {
+        await sayText(entry, buildAlreadyAppliedHTML(a.phone, {
           appId: a.apiId,
           apiHash: a.apiHash,
           testConfiguration: { ip: "", dc: "" },
           productionConfiguration: { ip: "", dc: "" },
-        }), { parse_mode: "HTML", reply_markup: mainMarkup });
+        }, texts().appAlreadyApplied), { parse_mode: "HTML", reply_markup: mainMarkup() });
         return "done";
       }
       // 发送成功，重置计数（后续登录码错误不属于手机号重试）
@@ -897,7 +925,7 @@ async function tgapiMainFlow(
     const sentCode = sentCodeOk;
     const randomHash = sentCode.hash;
     const applyTransport = sentCode.transport;
-    await ctx.reply(texts().afterRecvdCode, {
+    await sayText(ctx, texts().afterRecvdCode, {
       parse_mode: "HTML",
       // 必须是纯 ReplyKeyboardRemove：同时传 keyboard 字段会被 Telegram 按
       // ReplyKeyboardMarkup 解析，remove_keyboard 被忽略，「取消」键盘残留不消失。
@@ -915,7 +943,7 @@ async function tgapiMainFlow(
     > => {
       while (true) {
         const evt = await conversation.wait();
-        lang = langOf(evt);
+        lang = await langOf(evt);
         // 「取消」= 重置（键盘已随发码移除；restart 后由主键盘消息恢复）
         if (isExit(evt)) return { kind: "restart" };
         const rawText = evt.msg?.text ?? evt.msg?.caption ?? "";
@@ -927,7 +955,7 @@ async function tgapiMainFlow(
             `has_text=${Boolean(rawText)} extracted=${extracted ? "yes" : "no"}`,
         );
         if (!extracted) {
-          await evt.reply(texts().invalidCode, { parse_mode: "HTML" });
+          await sayText(evt, texts().invalidCode, { parse_mode: "HTML" });
           continue;
         }
         return { kind: "code", evt, code: extracted };
@@ -937,17 +965,20 @@ async function tgapiMainFlow(
     if (codeInput.kind === "restart") return "restart";
     const { evt: codeEvt, code: providedCode } = codeInput;
 
-    const progress = await codeEvt.reply(texts().beforeSuccLogin);
+    const progress = await sayText(codeEvt, texts().beforeSuccLogin);
     // editMessageText 只接受 inline keyboard，绝不能挂 reply keyboard（mainMarkup）：
     // 传了必然 400 "inline keyboard expected"，对话随之中断，用户停留在「正在提交」。
+    // v4.0.9：进度提示文案置空时没有可编辑的进度消息，结果直接以新消息发送
     const editProgress = async (
       text: string,
       parseHtml: boolean,
     ): Promise<void> => {
-      await codeEvt.api.editMessageText(chatId, progress.message_id, text, {
-        ...(parseHtml ? { parse_mode: "HTML" } : {}),
+      const other = {
+        ...(parseHtml ? { parse_mode: "HTML" as const } : {}),
         link_preview_options: { is_disabled: true },
-      });
+      };
+      if (progress) await codeEvt.api.editMessageText(chatId, progress.message_id, text, other);
+      else await sayText(codeEvt, text, other);
     };
 
     const login = await conversation.external(() =>
@@ -1042,17 +1073,19 @@ async function tgapiMainFlow(
       // 随新消息发送：editMessageText 不接受 reply keyboard（400 inline keyboard
       // expected），所以删除进度消息后以新消息重发结果并挂主键盘。
       const resultHTML = wasCreated
-        ? buildAppResultHTML(phone, info)
-        : buildAlreadyAppliedHTML(phone, info);
-      try {
-        await codeEvt.api.deleteMessage(chatId, progress.message_id);
-      } catch (error) {
-        console.error(
-          `TGAPI bot #${botId} delete progress message failed: user ${from.id} message_id=${progress.message_id}:`,
-          error,
-        );
+        ? buildAppResultHTML(phone, info, texts().appResult)
+        : buildAlreadyAppliedHTML(phone, info, texts().appAlreadyApplied);
+      if (progress?.message_id) {
+        try {
+          await codeEvt.api.deleteMessage(chatId, progress.message_id);
+        } catch (error) {
+          console.error(
+            `TGAPI bot #${botId} delete progress message failed: user ${from.id} message_id=${progress.message_id}:`,
+            error,
+          );
+        }
       }
-      await codeEvt.reply(resultHTML, { parse_mode: "HTML", reply_markup: mainMarkup });
+      await sayText(codeEvt, resultHTML, { parse_mode: "HTML", reply_markup: mainMarkup() });
       console.log(
         `TGAPI bot #${botId} conversation app credentials delivered: user ${from.id} app_id=${info.appId} was_created=${wasCreated} unlock_consumed=${unlockConsumed}`,
       );
@@ -1061,7 +1094,7 @@ async function tgapiMainFlow(
       const failRaw = slotText(templates?.fail, lang);
       const failureText = renderMenuTemplate(failRaw || texts().erredPage, {
         ...varsFromContext(codeEvt),
-        error: "my.telegram.org APP 抓取/创建失败",
+        error: texts().appCreateFailed,
       });
       await editProgress(failureText, Boolean(failRaw));
       // 键盘已随发码移除：流程结束必须恢复主键盘
@@ -1098,7 +1131,7 @@ async function tgapiMainFlow(
     // —— 按钮动作分发循环 ——
     while (true) {
       const evt = await conversation.wait();
-      lang = langOf(evt);
+      lang = await langOf(evt);
       const text = (evt.msg?.text ?? "").trim();
       // 「/start」与「取消」键盘按钮等价：重置回主键盘初始状态，并重置验证失败计数
       if (isExit(evt)) {
@@ -1112,10 +1145,10 @@ async function tgapiMainFlow(
       if (!resolved) {
         if (contact) {
           // 主菜单层收到联系人：提示从「创建 API」进入
-          await evt.reply(renderMenuTemplate(texts().contactAtMenu, varsFromContext(evt)));
+          await sayText(evt, renderMenuTemplate(texts().contactAtMenu, varsFromContext(evt)));
           continue;
         }
-        await evt.reply(texts().unknownInputHint);
+        await sayText(evt, texts().unknownInputHint);
         continue;
       }
 
@@ -1235,50 +1268,46 @@ async function tgapiMainFlow(
             await conversation.external((outside) => {
               outside.session.tgapiPlatform = value;
             });
-            const label = TGAPI_PLATFORM_LABELS[value] ?? value;
+            const label = tgApiPlatformLabels(texts())[value] ?? value;
             await replyTemplate(evt, action?.tgapi_success, texts().platformSet, {
               platform: label,
             }, backMarkup);
             break;
           }
           // 入口按钮：切换到平台键盘（每行 2 个共 8 个平台按钮 + 返回）
-          const backLabel = lang === "zh" ? "← 返回主键盘" : "← Back";
           const current = await conversation.external((outside) => outside.session.tgapiPlatform);
-          await evt.reply(texts().askPlatform, {
-            reply_markup: platformKeyboard(TGAPI_PLATFORM_LABELS, backLabel, current ?? undefined),
+          await sayText(evt, texts().askPlatform, {
+            reply_markup: platformKeyboard(tgApiPlatformLabels(texts()), texts().backButton, current ?? undefined),
           });
           let chosen = false;
           while (!chosen) {
             const pick = await conversation.wait();
-            lang = langOf(pick);
+            lang = await langOf(pick);
             if (isExit(pick)) {
               showMenu = true;
               continue outer;
             }
             const pickText = (pick.msg?.text ?? "").trim().replace(/^✅\s*/, "");
-            if (pickText === backLabel || pickText === "/setplatform") {
+            if (pickText === texts().backButton || pickText === "/setplatform") {
               await sendMenu(pick);
               chosen = true;
               break;
             }
-            const matched = Object.entries(TGAPI_PLATFORM_LABELS).find(
+            const matched = Object.entries(tgApiPlatformLabels(texts())).find(
               ([, label]) => label === pickText,
             );
             if (!matched) {
-              await pick.reply(texts().unknownInputHint);
+              await sayText(pick, texts().unknownInputHint);
               continue;
             }
             await conversation.external((outside) => {
               outside.session.tgapiPlatform = matched[0];
             });
             // 单条消息：设置确认随主键盘一并重新显示（平台键盘为 one_time，选中后关闭）
-            await pick.reply(
-              renderMenuTemplate(texts().platformSet, {
+            await sayText(pick, renderMenuTemplate(texts().platformSet, {
                 ...varsFromContext(pick),
                 platform: matched[1],
-              }),
-              { reply_markup: mainMarkup },
-            );
+              }), { reply_markup: mainMarkup() },);
             chosen = true;
           }
           break;
@@ -1286,18 +1315,18 @@ async function tgapiMainFlow(
         case "language": {
           const target = resolveTgApiLanguageValue(action?.tgapi_value);
           if (!target) {
-            const warn = await evt.reply("⚠️ 暂时无法切换语言，请稍后重试。");
-            await trackBotMessage(warn.message_id);
+            const warn = await sayText(evt, texts().languageSwitchFailed);
+            await trackBotMessage(warn?.message_id);
             break;
           }
           await conversation.external((outside) => {
             outside.session.tgapiLang = target;
           });
           lang = target;
-          const confirmMsg = await evt.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target), {
+          const confirmMsg = await sayText(evt, resolveTgApiSystemTexts(cfg, target).languageHelp(target), {
             ...(backMarkup ? { reply_markup: backMarkup } : {}),
           });
-          await trackBotMessage(confirmMsg.message_id);
+          await trackBotMessage(confirmMsg?.message_id);
           break;
         }
         case "help": {
@@ -1305,29 +1334,38 @@ async function tgapiMainFlow(
           break;
         }
         case "support": {
-          await replyTemplate(evt, action?.tgapi_response, texts().supportText, {}, backMarkup);
+          // v4.0.8 客服支持 / 用户反馈（工单）：发送客服支持消息 + 「提交工单」「我的工单」内嵌按钮
+          //（按钮级 tgapi_response = 欢迎正文覆盖；消息标题跟随按钮名称）。对话不在此等待输入：
+          // 工单内容由 registerSupportHandlers 的输入处理器承接（其注册先于对话中间件），
+          // 对话停留在主循环等待下一条键盘按钮更新
+          const welcomeOverride = action?.tgapi_response ? slotText(action.tgapi_response, lang) : "";
+          await conversation.external((outside) =>
+            openSupportMenu(
+              outside as unknown as BotContext,
+              // 键盘按钮触发 = 标题跟随按钮名称；/support 指令触发 = 使用文案配置的标题
+              text === "/support" ? "" : text,
+              welcomeOverride ? { welcome: renderMenuTemplate(welcomeOverride, varsFromContext(evt)) } : {},
+            ),
+          );
           break;
         }
         case "settitle": {
           if (action?.tgapi_response) {
             await replyTemplate(evt, action.tgapi_response, "");
           } else {
-            await evt.reply(
-              renderTgApiTextTemplate(texts().askAppTitle, cfg.appTitle),
-              { parse_mode: "HTML" },
-            );
+            await sayText(evt, renderTgApiTextTemplate(texts().askAppTitle, cfg.appTitle), { parse_mode: "HTML" },);
           }
           let settled = false;
           while (!settled) {
             const input = await conversation.waitFor("message:text");
-            lang = langOf(input);
+            lang = await langOf(input);
             if (isExit(input)) {
               showMenu = true;
               continue outer;
             }
             const value = (input.msg?.text ?? "").trim();
             if (!value || value.length > 32) {
-              await input.reply(sys().titleInvalid);
+              await sayText(input, sys().titleInvalid);
               continue;
             }
             await conversation.external((outside) => {
@@ -1342,22 +1380,19 @@ async function tgapiMainFlow(
           if (action?.tgapi_response) {
             await replyTemplate(evt, action.tgapi_response, "");
           } else {
-            await evt.reply(
-              renderTgApiTextTemplate(texts().askAppDescription, cfg.appDescription),
-              { parse_mode: "HTML" },
-            );
+            await sayText(evt, renderTgApiTextTemplate(texts().askAppDescription, cfg.appDescription), { parse_mode: "HTML" },);
           }
           let settled = false;
           while (!settled) {
             const input = await conversation.waitFor("message:text");
-            lang = langOf(input);
+            lang = await langOf(input);
             if (isExit(input)) {
               showMenu = true;
               continue outer;
             }
             const value = (input.msg?.text ?? "").trim();
             if (!value || value.length > 200) {
-              await input.reply(sys().descriptionInvalid);
+              await sayText(input, sys().descriptionInvalid);
               continue;
             }
             await conversation.external((outside) => {
@@ -1371,7 +1406,7 @@ async function tgapiMainFlow(
           break;
         }
         default:
-          await evt.reply(`⚠️ 未知的 TGAPI 功能：${resolved.func}`);
+          await sayText(evt, renderMenuTemplate(texts().unknownFunc, { func: resolved.func }));
       }
     }
   }

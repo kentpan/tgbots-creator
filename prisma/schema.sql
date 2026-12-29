@@ -543,3 +543,42 @@ CREATE TABLE IF NOT EXISTS "api_key_call_logs" (
   "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS "idx_api_key_call_logs_key" ON "api_key_call_logs"("key_id", "created_time" DESC);
+
+-- v4.0.8 用户反馈（客服支持工单）：用户通过机器人「客服支持 / 用户反馈」交互提交的工单
+--（一条用户消息 = 一张工单；bot_id + user_id 维度隔离），客服在管理后台「机器人 → 用户反馈」回复
+CREATE TABLE IF NOT EXISTS "feedback_tickets" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "bot_id" INTEGER NOT NULL,
+  "user_id" BIGINT NOT NULL,
+  "chat_id" BIGINT NOT NULL,
+  "username" TEXT,
+  "first_name" TEXT,
+  "bot_name" TEXT,
+  "phone" TEXT,
+  "content_type" TEXT NOT NULL DEFAULT 'text',
+  "text" TEXT,
+  "file_id" TEXT,
+  "message_id" INTEGER,
+  "status" TEXT NOT NULL DEFAULT 'open',
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updated_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_feedback_tickets_bot_status" ON "feedback_tickets"("bot_id", "status", "id" DESC);
+CREATE INDEX IF NOT EXISTS "idx_feedback_tickets_user" ON "feedback_tickets"("bot_id", "user_id", "id" DESC);
+
+-- v4.0.8 工单往来记录：from_admin=1 客服在管理后台的回复（经机器人私聊送达用户），
+-- from_admin=0 用户在机器人内追加的补充说明；送达结果（message_id / delivery_error）随行记录
+CREATE TABLE IF NOT EXISTS "feedback_replies" (
+  "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "ticket_id" INTEGER NOT NULL,
+  "from_admin" INTEGER NOT NULL DEFAULT 1,
+  "admin_id" INTEGER,
+  "admin_username" TEXT,
+  "content_type" TEXT NOT NULL DEFAULT 'text',
+  "text" TEXT NOT NULL DEFAULT '',
+  "file_id" TEXT,
+  "message_id" INTEGER,
+  "delivery_error" TEXT,
+  "created_time" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS "idx_feedback_replies_ticket" ON "feedback_replies"("ticket_id", "id");

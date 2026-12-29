@@ -10,6 +10,7 @@ import { APP_VERSION } from "@/lib/app-version";
 import { getGlobalStats } from "@/database/operations";
 import { config } from "@/config/settings";
 import { BOT_TEXT_DEFAULTS } from "@/services/bot-messages";
+import { botText, replyText } from "./i18n";
 import type { MenuCommandRegistry, MenuCommandRunner } from "@/services/bot-menu";
 
 /**
@@ -63,21 +64,26 @@ function targetFromReply(ctx: BotContext): { id: number; name: string; messageId
   return null;
 }
 
-/** 群组管理指令公共壳：校验群组/目标后执行 */
+/** 群组管理指令公共壳：校验群组/目标后执行（usageKey = 该指令用法提示的文案 key） */
 async function moderationGuard(
   ctx: BotContext,
-  usage: string,
+  usageKey: string,
 ): Promise<{ chatId: number; target: { id: number; name: string; messageId?: number } } | null> {
   if (!ctx.chat || (ctx.chat.type !== "group" && ctx.chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 该指令仅在群组中可用，且需要对目标用户的消息回复使用。");
+    await replyText(ctx, "cmd_mod_group_only");
     return null;
   }
   const target = targetFromReply(ctx);
   if (!target) {
-    await ctx.reply(`⚠️ 请先回复目标用户的消息，再使用：\n${usage}`);
+    await replyText(ctx, "cmd_mod_need_reply", { usage: botText(ctx, usageKey) });
     return null;
   }
   return { chatId: ctx.chat.id, target };
+}
+
+/** 管理指令文案变量：目标用户名称与 ID */
+function targetVars(target: { id: number; name: string }): { target_name: string; target_id: string } {
+  return { target_name: target.name, target_id: String(target.id) };
 }
 
 function humanizeTelegramError(error: unknown): string {
@@ -97,7 +103,7 @@ export async function cmdMenu(ctx: BotContext): Promise<void> {
   if (ctx.interfaceMenuEnabled === false) {
     return;
   }
-  const text = ctx.botTexts?.menu_hint ?? BOT_TEXT_DEFAULTS.menu_hint;
+  const text = ctx.t ? ctx.t("menu_hint") : (ctx.botTexts?.menu_hint ?? BOT_TEXT_DEFAULTS.menu_hint);
   if (!text.trim()) return;
   // @grammyjs/menu 官方约束：Menu 实例只能发给安装它的 bot —— 菜单 bot 实例
   // 优先发自己安装的菜单（ctx.botMenu），主 bot 无 botMenu 注入走全局 mainMenu
@@ -106,63 +112,64 @@ export async function cmdMenu(ctx: BotContext): Promise<void> {
 
 /** /about — 关于本机器人 */
 export async function cmdAbout(ctx: BotContext): Promise<void> {
-  const lines =
-    "🤖 *关于本机器人*\n\n" +
-    `• 名称：${ctx.me.first_name}${ctx.me.username ? ` (@${ctx.me.username})` : ""}\n` +
-    `• 引擎：grammY + Telegram Bot API\n` +
-    `• 框架：TGuard v${APP_VERSION}\n` +
-    "• 能力：入群验证 / 群组管理 / AI 客服 / 指令菜单\n\n" +
-    "由 [TGuard](https://github.com/SideCloudGroup/TGuard) 强力驱动";
-  await ctx.reply(lines, { parse_mode: "MarkdownV2", link_preview_options: { is_disabled: true } });
+  await replyText(
+    ctx,
+    "cmd_about",
+    { bot_name: ctx.me.first_name, bot_username: ctx.me.username ? `@${ctx.me.username}` : "", version: APP_VERSION },
+    { parse_mode: "MarkdownV2", link_preview_options: { is_disabled: true } },
+  );
 }
 
 /** /id — 查询当前聊天与用户 ID */
 export async function cmdId(ctx: BotContext): Promise<void> {
-  const lines: string[] = [];
-  if (ctx.from) lines.push(`• 你的用户 ID：\`${ctx.from.id}\``);
-  if (ctx.chat) {
-    lines.push(`• 当前聊天 ID：\`${ctx.chat.id}\``);
-    lines.push(`• 聊天类型：${ctx.chat.type}`);
-    if (ctx.chat.type === "group" || ctx.chat.type === "supergroup") {
-      lines.push(`• 群组名称：${ctx.chat.title ?? "—"}`);
-    }
-  }
-  if (ctx.message?.message_thread_id !== undefined) {
-    lines.push(`• 话题 ID：\`${ctx.message.message_thread_id}\``);
-  }
-  await ctx.reply(`🆔 *ID 信息*\n\n${lines.join("\n")}`, { parse_mode: "MarkdownV2" });
+  const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+  await replyText(
+    ctx,
+    "cmd_id",
+    {
+      user_id: ctx.from ? String(ctx.from.id) : "",
+      chat_id: ctx.chat ? String(ctx.chat.id) : "",
+      chat_type: ctx.chat?.type ?? "",
+      group_title: isGroup ? (ctx.chat?.title ?? "—") : "",
+      thread_id: ctx.message?.message_thread_id !== undefined ? String(ctx.message.message_thread_id) : "",
+    },
+    { parse_mode: "MarkdownV2" },
+  );
 }
 
 /** /info — 查看用户信息（可回复目标消息） */
 export async function cmdInfo(ctx: BotContext): Promise<void> {
   const target = ctx.message?.reply_to_message?.from ?? ctx.from;
   if (!target) {
-    await ctx.reply("⚠️ 无法识别用户。");
+    await replyText(ctx, "cmd_info_no_user");
     return;
   }
-  const lines = [
-    `• 用户 ID：\`${target.id}\``,
-    `• 姓名：${[target.first_name, target.last_name].filter(Boolean).join(" ") || "—"}`,
-    `• 用户名：${target.username ? `@${target.username}` : "无"}`,
-    `• 是否机器人：${target.is_bot ? "是" : "否"}`,
-  ];
+  const vars: Record<string, unknown> = {
+    target_id: String(target.id),
+    target_name: [target.first_name, target.last_name].filter(Boolean).join(" ") || "—",
+    target_username: target.username ? `@${target.username}` : botText(ctx, "cmd_value_none"),
+    target_is_bot: botText(ctx, target.is_bot ? "cmd_value_yes" : "cmd_value_no"),
+    member_status: "",
+  };
   if (ctx.chat && (ctx.chat.type === "group" || ctx.chat.type === "supergroup")) {
     try {
       const member = await ctx.api.getChatMember(ctx.chat.id, target.id);
-      const statusMap: Record<string, string> = {
-        creator: "群主",
-        administrator: "管理员",
-        member: "普通成员",
-        restricted: "受限成员",
-        left: "未入群",
-        kicked: "已被封禁",
+      const statusKeys: Record<string, string> = {
+        creator: "cmd_role_creator",
+        administrator: "cmd_role_administrator",
+        member: "cmd_role_member",
+        restricted: "cmd_role_restricted",
+        left: "cmd_role_left",
+        kicked: "cmd_role_kicked",
       };
-      lines.push(`• 群内身份：${statusMap[member.status] ?? member.status}`);
-    } catch {
-      lines.push("• 群内身份：获取失败");
+      const statusKey = statusKeys[member.status];
+      vars.member_status = statusKey ? botText(ctx, statusKey) : member.status;
+    } catch (error) {
+      console.warn(`[cmd_info] getChatMember failed for chat ${String(ctx.chat.id)} user ${target.id}:`, error);
+      vars.member_status = botText(ctx, "cmd_role_fetch_failed");
     }
   }
-  await ctx.reply(`👤 *用户信息*\n\n${lines.join("\n")}`, { parse_mode: "MarkdownV2" });
+  await replyText(ctx, "cmd_info", vars, { parse_mode: "MarkdownV2" });
 }
 
 /** /ping — 检测机器人响应延迟 */
@@ -171,49 +178,51 @@ export async function cmdPing(ctx: BotContext): Promise<void> {
   try {
     await ctx.api.getMe();
     const latency = Date.now() - started;
-    await ctx.reply(`🏓 Pong！\n\n• Bot API 往返延迟：\`${latency} ms\``, { parse_mode: "MarkdownV2" });
+    await replyText(ctx, "cmd_ping", { latency }, { parse_mode: "MarkdownV2" });
   } catch (error) {
-    await ctx.reply(`🏓 Pong（API 探测失败：${humanizeTelegramError(error)}）`);
+    console.warn("[cmd_ping] getMe failed:", error);
+    await replyText(ctx, "cmd_ping_fail", { error: humanizeTelegramError(error) });
   }
 }
 
 /** /time — 查看服务器时间 */
 export async function cmdTime(ctx: BotContext): Promise<void> {
   const now = new Date();
-  await ctx.reply(
-    `🕐 *服务器时间*\n\n• 北京时间：\`${formatShanghai(now)}\`\n• 时区：\`${SHANGHAI_TZ}\``,
-    { parse_mode: "MarkdownV2" },
-  );
+  await replyText(ctx, "cmd_time", { time: formatShanghai(now), timezone: SHANGHAI_TZ }, { parse_mode: "MarkdownV2" });
 }
 
 /** /cancel — 取消当前操作 */
 export async function cmdCancel(ctx: BotContext): Promise<void> {
   ctx.session = {};
-  await ctx.reply("✅ 已取消当前操作。如需重新开始，请发送 /start。");
+  await replyText(ctx, "cmd_cancel");
 }
 
 /** /rules — 查看群规（读取群组描述） */
 export async function cmdRules(ctx: BotContext): Promise<void> {
   if (!ctx.chat) {
-    await ctx.reply("⚠️ 无法识别当前聊天。");
+    await replyText(ctx, "cmd_rules_no_chat");
     return;
   }
   if (!isGroupChat(ctx)) {
-    await ctx.reply("⚠️ 群规仅在群组中提供，请进入群组后使用 /rules。");
+    await replyText(ctx, "cmd_rules_group_only");
     return;
   }
   try {
     const chat = await ctx.api.getChat(ctx.chat.id);
     const description = "description" in chat ? String(chat.description ?? "").trim() : "";
     if (description) {
-      await ctx.reply(`📜 *${ctx.chat.title ?? "群规"}* 群规\n\n${description}`, { parse_mode: "MarkdownV2" });
-    } else {
-      await ctx.reply(
-        "📜 本群尚未设置群规。\n\n提示：管理员可在 Telegram 群组设置 →「描述」中填写群规，成员使用 /rules 即可查看。",
+      await replyText(
+        ctx,
+        "cmd_rules",
+        { rules_title: ctx.chat.title ?? botText(ctx, "cmd_rules_default_title"), rules: description },
+        { parse_mode: "MarkdownV2" },
       );
+    } else {
+      await replyText(ctx, "cmd_rules_empty");
     }
   } catch (error) {
-    await ctx.reply(`❌ 获取群规失败：${humanizeTelegramError(error)}`);
+    console.warn(`[cmd_rules] getChat failed for chat ${String(ctx.chat.id)}:`, error);
+    await replyText(ctx, "cmd_rules_fail", { error: humanizeTelegramError(error) });
   }
 }
 
@@ -221,14 +230,19 @@ export async function cmdRules(ctx: BotContext): Promise<void> {
 export async function cmdReport(ctx: BotContext): Promise<void> {
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 举报功能仅在群组中可用：请回复要举报的消息使用 /report。");
+    await replyText(ctx, "cmd_report_group_only");
     return;
   }
   const reported = ctx.message?.reply_to_message;
   if (!reported) {
-    await ctx.reply("⚠️ 请先回复要举报的消息，再发送 /report。");
+    await replyText(ctx, "cmd_report_need_reply");
     return;
   }
+  const unknownLabel = botText(ctx, "cmd_value_unknown");
+  const userLabel = (user: { first_name?: string; last_name?: string; id: number } | undefined) =>
+    user ? `${[user.first_name, user.last_name].filter(Boolean).join(" ")} (${user.id})` : unknownLabel;
+  const reporterLabel = userLabel(ctx.from);
+  const reportedLabel = userLabel(reported.from);
   try {
     const admins = await ctx.api.getChatAdministrators(chat.id);
     let notified = 0;
@@ -237,21 +251,27 @@ export async function cmdReport(ctx: BotContext): Promise<void> {
       try {
         await ctx.api.sendMessage(
           admin.user.id,
-          `🚨 收到群组举报\n\n• 群组：${chat.title}\n• 举报人：${ctx.from ? `${[ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ")} (${ctx.from.id})` : "未知"}\n• 被举报用户：${reported.from ? `${[reported.from.first_name, reported.from.last_name].filter(Boolean).join(" ")} (${reported.from.id})` : "未知"}`,
+          botText(ctx, "cmd_report_admin_notice", {
+            chat_title: chat.title,
+            reporter: reporterLabel,
+            reported: reportedLabel,
+          }),
         );
         notified += 1;
-      } catch {
-        /* 管理员私聊不可达时跳过 */
+      } catch (error) {
+        // 管理员私聊不可达时跳过
+        console.warn(`[cmd_report] notify admin ${admin.user.id} failed:`, error);
       }
     }
-    await ctx.reply(
-      notified > 0
-        ? `🚨 已收到举报，并私下通知了 ${notified} 位群管理员，感谢你的贡献。`
-        : "🚨 已收到举报（管理员私聊通知失败，请管理员检查隐私设置）。",
+    await replyText(
+      ctx,
+      notified > 0 ? "cmd_report_done" : "cmd_report_done_no_admin",
+      { count: notified },
       { reply_parameters: { message_id: reported.message_id, allow_sending_without_reply: true } },
     );
   } catch (error) {
-    await ctx.reply(`❌ 举报处理失败：${humanizeTelegramError(error)}`);
+    console.warn(`[cmd_report] getChatAdministrators failed for chat ${String(chat.id)}:`, error);
+    await replyText(ctx, "cmd_report_fail", { error: humanizeTelegramError(error) });
   }
 }
 
@@ -266,66 +286,74 @@ export async function cmdAdminPanel(ctx: BotContext): Promise<void> {
     const { getTelegramRuntimeSettings } = await import("@/services/bot-transport");
     const settings = await getTelegramRuntimeSettings();
     baseUrl = settings.webhookBaseUrl?.trim() ?? "";
-  } catch {
-    /* 设置不可用时提示通用入口 */
+  } catch (error) {
+    // 设置不可用时提示通用入口
+    console.warn("[cmd_admin_panel] read telegram runtime settings failed:", error);
   }
-  const panel = baseUrl ? `${baseUrl.replace(/\/+$/, "")}/admin` : "TGuard 管理后台（/admin）";
-  await ctx.reply(
-    `🛠 *管理面板*\n\n• 入口：${panel}\n• 凭据：管理员账号登录\n\n支持机器人管理、群组配置、验证方式与数据统计。`,
+  const panel = baseUrl ? `${baseUrl.replace(/\/+$/, "")}/admin` : botText(ctx, "cmd_admin_panel_default");
+  await replyText(
+    ctx,
+    "cmd_admin_panel",
+    { panel },
     { parse_mode: "MarkdownV2", link_preview_options: { is_disabled: true } },
   );
 }
 
 /** /settings — 查看机器人当前设置摘要 */
 export async function cmdSettings(ctx: BotContext): Promise<void> {
-  let statsText = "";
+  const vars: Record<string, unknown> = {
+    verification_timeout: config.bot.verificationTimeout,
+    verification_button: config.bot.verificationButtonText,
+    captcha_provider: config.captcha.provider,
+    external_api: botText(ctx, config.api.enable ? "cmd_value_enabled" : "cmd_value_disabled"),
+    admin_count: config.bot.adminIds.length,
+    stats: "",
+    total_requests: "",
+    approval_rate: "",
+  };
   try {
     const stats = await getGlobalStats();
     if (stats) {
-      statsText = `\n• 验证总量：${stats.total_requests}（通过率 ${stats.approval_rate.toFixed(1)}%）`;
+      vars.stats = "1";
+      vars.total_requests = stats.total_requests;
+      vars.approval_rate = stats.approval_rate.toFixed(1);
     }
-  } catch {
-    /* 统计失败不阻塞设置展示 */
+  } catch (error) {
+    // 统计失败不阻塞设置展示
+    console.warn("[cmd_settings] getGlobalStats failed:", error);
   }
-  await ctx.reply(
-    "⚙️ *机器人设置摘要*\n\n" +
-      `• 验证超时：${config.bot.verificationTimeout} 秒\n` +
-      `• 验证按钮文案：${config.bot.verificationButtonText}\n` +
-      `• 人机验证：${config.captcha.provider}\n` +
-      `• 外部 API：${config.api.enable ? "已启用" : "未启用"}\n` +
-      `• 管理员数量：${config.bot.adminIds.length}${statsText}\n\n` +
-      "更多配置请登录 TGuard 管理后台修改。",
-    { parse_mode: "MarkdownV2" },
-  );
+  await replyText(ctx, "cmd_settings", vars, { parse_mode: "MarkdownV2" });
 }
 
 /** /ban — 封禁用户（回复目标消息） */
 export async function cmdBan(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/ban（回复目标消息）");
+  const guard = await moderationGuard(ctx, "cmd_usage_ban");
   if (!guard) return;
   try {
     await ctx.api.banChatMember(guard.chatId, guard.target.id);
-    await ctx.reply(`🔨 已封禁 ${guard.target.name}（${guard.target.id}），该用户将无法再加入群组。`);
+    await replyText(ctx, "cmd_ban_done", targetVars(guard.target));
   } catch (error) {
-    await ctx.reply(`❌ 封禁失败：${humanizeTelegramError(error)}\n\n请确认机器人拥有「封禁用户」管理员权限。`);
+    console.warn(`[cmd_ban] banChatMember failed:`, error);
+    await replyText(ctx, "cmd_ban_fail", { error: humanizeTelegramError(error) });
   }
 }
 
 /** /unban — 解除封禁 */
 export async function cmdUnban(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/unban（回复目标消息，或直接输入用户 ID）");
+  const guard = await moderationGuard(ctx, "cmd_usage_unban");
   if (!guard) return;
   try {
     await ctx.api.unbanChatMember(guard.chatId, guard.target.id, { only_if_banned: true });
-    await ctx.reply(`✅ 已解除 ${guard.target.name}（${guard.target.id}）的封禁，对方现在可以重新申请入群。`);
+    await replyText(ctx, "cmd_unban_done", targetVars(guard.target));
   } catch (error) {
-    await ctx.reply(`❌ 解封失败：${humanizeTelegramError(error)}`);
+    console.warn(`[cmd_unban] unbanChatMember failed:`, error);
+    await replyText(ctx, "cmd_unban_fail", { error: humanizeTelegramError(error) });
   }
 }
 
 /** /mute — 禁言用户（可选时长，默认 60 分钟） */
 export async function cmdMute(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/mute [分钟]（回复目标消息，默认 60 分钟）");
+  const guard = await moderationGuard(ctx, "cmd_usage_mute");
   if (!guard) return;
   const argText = typeof ctx.match === "string" ? ctx.match.trim() : "";
   const minutes = Math.min(60 * 24 * 7, Math.max(1, Number(argText) || 60));
@@ -348,15 +376,16 @@ export async function cmdMute(ctx: BotContext): Promise<void> {
       },
       { until_date: untilDate },
     );
-    await ctx.reply(`🔇 已禁言 ${guard.target.name}（${guard.target.id}）${minutes} 分钟。`);
+    await replyText(ctx, "cmd_mute_done", { ...targetVars(guard.target), minutes });
   } catch (error) {
-    await ctx.reply(`❌ 禁言失败：${humanizeTelegramError(error)}\n\n请确认机器人拥有「限制用户」管理员权限。`);
+    console.warn(`[cmd_mute] restrictChatMember failed:`, error);
+    await replyText(ctx, "cmd_mute_fail", { error: humanizeTelegramError(error) });
   }
 }
 
 /** /unmute — 解除禁言 */
 export async function cmdUnmute(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/unmute（回复目标消息）");
+  const guard = await moderationGuard(ctx, "cmd_usage_unmute");
   if (!guard) return;
   try {
     await ctx.api.restrictChatMember(guard.chatId, guard.target.id, {
@@ -375,22 +404,24 @@ export async function cmdUnmute(ctx: BotContext): Promise<void> {
       can_pin_messages: false,
       can_manage_topics: false,
     });
-    await ctx.reply(`🔊 已解除 ${guard.target.name}（${guard.target.id}）的禁言。`);
+    await replyText(ctx, "cmd_unmute_done", targetVars(guard.target));
   } catch (error) {
-    await ctx.reply(`❌ 解除禁言失败：${humanizeTelegramError(error)}`);
+    console.warn(`[cmd_unmute] restrictChatMember failed:`, error);
+    await replyText(ctx, "cmd_unmute_fail", { error: humanizeTelegramError(error) });
   }
 }
 
 /** /kick — 踢出用户（封禁后立即解封，用户可重新申请入群） */
 export async function cmdKick(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/kick（回复目标消息）");
+  const guard = await moderationGuard(ctx, "cmd_usage_kick");
   if (!guard) return;
   try {
     await ctx.api.banChatMember(guard.chatId, guard.target.id);
     await ctx.api.unbanChatMember(guard.chatId, guard.target.id);
-    await ctx.reply(`👢 已将 ${guard.target.name}（${guard.target.id}）移出群组（可重新申请入群）。`);
+    await replyText(ctx, "cmd_kick_done", targetVars(guard.target));
   } catch (error) {
-    await ctx.reply(`❌ 踢出失败：${humanizeTelegramError(error)}\n\n请确认机器人拥有「封禁用户」管理员权限。`);
+    console.warn(`[cmd_kick] ban/unban failed:`, error);
+    await replyText(ctx, "cmd_kick_fail", { error: humanizeTelegramError(error) });
   }
 }
 
@@ -407,7 +438,7 @@ const WARN_BAN_THRESHOLD = 3;
 
 /** /warn — 警告用户（累计 3 次自动封禁） */
 export async function cmdWarn(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/warn [原因]（回复目标消息）");
+  const guard = await moderationGuard(ctx, "cmd_usage_warn");
   if (!guard) return;
   const reason = typeof ctx.match === "string" ? ctx.match.trim() : "";
   const key = `${guard.chatId}:${guard.target.id}`;
@@ -417,39 +448,39 @@ export async function cmdWarn(ctx: BotContext): Promise<void> {
     try {
       await ctx.api.banChatMember(guard.chatId, guard.target.id);
       warnStore().delete(key);
-      await ctx.reply(
-        `⚠️ ${guard.target.name}（${guard.target.id}）已被第 ${count} 次警告，达到 ${WARN_BAN_THRESHOLD} 次上限，已自动封禁。${reason ? `\n原因：${reason}` : ""}`,
-      );
+      await replyText(ctx, "cmd_warn_banned", { ...targetVars(guard.target), count, limit: WARN_BAN_THRESHOLD, reason });
     } catch (error) {
-      await ctx.reply(`⚠️ 警告已达上限但自动封禁失败：${humanizeTelegramError(error)}`);
+      console.warn(`[cmd_warn] banChatMember failed:`, error);
+      await replyText(ctx, "cmd_warn_ban_fail", { error: humanizeTelegramError(error) });
     }
     return;
   }
-  await ctx.reply(
-    `⚠️ ${guard.target.name}（${guard.target.id}）被警告（第 ${count}/${WARN_BAN_THRESHOLD} 次）。${reason ? `\n原因：${reason}` : ""}`,
+  await replyText(
+    ctx,
+    "cmd_warn_done",
+    { ...targetVars(guard.target), count, limit: WARN_BAN_THRESHOLD, reason },
     { reply_parameters: guard.target.messageId ? { message_id: guard.target.messageId, allow_sending_without_reply: true } : undefined },
   );
 }
 
 /** /warns — 查看用户警告次数 */
 export async function cmdWarns(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/warns（回复目标消息）");
+  const guard = await moderationGuard(ctx, "cmd_usage_warns");
   if (!guard) return;
   const count = warnStore().get(`${guard.chatId}:${guard.target.id}`) ?? 0;
-  await ctx.reply(
-    `📋 ${guard.target.name}（${guard.target.id}）当前警告：${count}/${WARN_BAN_THRESHOLD} 次。`,
-  );
+  await replyText(ctx, "cmd_warns", { ...targetVars(guard.target), count, limit: WARN_BAN_THRESHOLD });
 }
 
 /** /pin — 置顶消息（回复目标消息） */
 export async function cmdPin(ctx: BotContext): Promise<void> {
-  const guard = await moderationGuard(ctx, "/pin（回复要置顶的消息）");
+  const guard = await moderationGuard(ctx, "cmd_usage_pin");
   if (!guard || !guard.target.messageId) return;
   try {
     await ctx.api.pinChatMessage(guard.chatId, guard.target.messageId, { disable_notification: true });
-    await ctx.reply("📌 已置顶该消息。");
+    await replyText(ctx, "cmd_pin_done");
   } catch (error) {
-    await ctx.reply(`❌ 置顶失败：${humanizeTelegramError(error)}\n\n请确认机器人拥有「置顶消息」管理员权限。`);
+    console.warn(`[cmd_pin] pinChatMessage failed:`, error);
+    await replyText(ctx, "cmd_pin_fail", { error: humanizeTelegramError(error) });
   }
 }
 
@@ -519,9 +550,9 @@ export function registerBuiltinCommandHandlers(
     const entry = BUILTIN_COMMAND_REGISTRY[item.name];
     let handler: (ctx: BotContext) => Promise<void>;
     if (!entry) {
-      const introText = item.intro || item.description || "内置指令";
       handler = async (ctx) => {
-        await ctx.reply(`⌨️ /${item.name}\n\n${introText}`);
+        const intro = item.intro || item.description || botText(ctx, "cmd_intro_fallback");
+        await replyText(ctx, "cmd_intro", { command: item.name, intro });
       };
     } else {
       handler = entry.handler;
@@ -529,7 +560,7 @@ export function registerBuiltinCommandHandlers(
         const wrapped = handler;
         handler = async (ctx) => {
           if (ctx.chat?.type !== "private") {
-            await ctx.reply("⚠️ 该指令请在与机器人的私聊中使用。");
+            await replyText(ctx, "cmd_private_only");
             return;
           }
           await wrapped(ctx);
@@ -541,7 +572,7 @@ export function registerBuiltinCommandHandlers(
       const adminRestricted = entry?.adminOnly === true;
       const runner: MenuCommandRunner = async (ctx) => {
         if (adminRestricted && !isAdmin(ctx.from?.id)) {
-          await ctx.reply("⚠️ 该指令仅管理员可用。");
+          await replyText(ctx as BotContext, "cmd_admin_only");
           return;
         }
         await gated(ctx as BotContext);

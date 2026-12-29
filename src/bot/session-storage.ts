@@ -733,8 +733,8 @@ export interface BotSessionData {
     /** 申请成功后需再次解锁（按钮 tgapi_relock=true 带入）：成功后消费解锁台账 */
     pendingRelock?: boolean;
   };
-  /** TGAPI 对话语言偏好（v2.1.7 中英文双语；未设置时按用户 language_code 自动识别） */
-  tgapiLang?: "zh" | "en";
+  /** TGAPI 对话语言偏好（v2.1.7 中英文双语；v4.0.9 可为管理端追加语言；未设置时按用户 language_code 自动识别） */
+  tgapiLang?: string;
   /** TGAPI 星星解锁发票已发送（防任意文本重复弹发票） */
   tgapiStarsInvoiceSent?: boolean;
   /** v2.3 通用门禁挑战（bot/composers/gate.ts）：进行中的解锁验证方式与自生成验证码 */
@@ -776,6 +776,17 @@ export interface BotSessionData {
     /** v3.0.4 锁定用户回复开关（随按钮配置透传） */
     lockUser?: boolean;
   };
+  /**
+   * v4.0.8 客服支持 / 用户反馈（工单）等待阶段：ticket=等待用户发送工单内容；
+   * append=等待用户发送对 ticketId 工单的补充说明。userId 绑定发起用户（仅本人下一条私聊消息生效）。
+   */
+  support?: {
+    stage: "ticket" | "append";
+    ticketId?: string;
+    userId: string;
+  };
+  /** v4.0.9 用户在私聊中向机器人共享过的手机号（联系人消息；提交工单时能获取到则记录） */
+  supportPhone?: string;
 }
 
 export type BotSessionContext = BotContext;

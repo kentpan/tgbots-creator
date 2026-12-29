@@ -16,7 +16,7 @@ import {
   type ExternalVerifyResult,
 } from "@/services/external-verify";
 import type { CodeApiConfig } from "@/services/external-verify";
-import { TGAPI_SYSTEM_TEXTS, type TgApiBotConfig, type TgApiLang } from "@/services/tgapi-config";
+import { resolveTgApiSystemTexts, type TgApiBotConfig, type TgApiLang } from "@/services/tgapi-config";
 
 /**
  * TGAPI 门禁通用组件（v2.2.2）——grammy Router 中间件形态 + 共享核验核心。
@@ -226,7 +226,7 @@ export function createTgApiGateRouter(options: TgApiGateRouterOptions): Router<B
 
   router.route("locked", async (ctx) => {
     const lang = options.langOf(ctx);
-    const sys = TGAPI_SYSTEM_TEXTS[lang];
+    const sys = resolveTgApiSystemTexts(deps.cfg, lang);
     if (deps.cfg.unlockMode === "stars") {
       const amount = deps.cfg.starsAmount ?? 0;
       if (amount < 1) {

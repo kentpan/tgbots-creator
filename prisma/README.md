@@ -165,6 +165,27 @@
 ## v4.0.7
 
 - Schema：无表/列/索引结构变更；`bot_commands` 内置指令字典新增 `/empty`（`empty` / 无指令菜单），`src/database/bootstrap.ts` 的 `BUILTIN_COMMANDS` 同步。
-- 数据迁移：必须更新旧库字典以使其可选中，迁移文件 `prisma/sql-upgrade-v4.0.7.sql`（`INSERT OR IGNORE` 守卫式插入，SQLite 与 D1 共用，幂等可重跑）。
+- 数据迁移：必须更新旧库字典以使其可选中，迁移文件 `prisma/sql-upgrade-v4.0.7.sql`（`INSERT OR IGNORE` 守卫式插入，SQLite 与 D1 共用，幂等可重跑）。（**2026-12-28 已并入 `sql-upgrade-v4.0.8.sql` 并删除**，见 v4.0.8）
 - 行为变化：选中 `/empty` 后 Telegram 指令菜单同步一律 `setMyCommands([])`（含 `/start`）；自定义键盘与内嵌按钮的「设置平台」「语言」默认配置改为自定义子菜单；`/language` 按 `tgapi_value` 策略匹配 中文/Chinese、English/英文（不区分大小写）切换；门禁解锁两项对齐为通用能力覆盖消息内嵌按钮/自定义键盘/指令菜单；运行端用户提示文案中性化。
 - 验证：`npx tsc --noEmit`、改动文件 ESLint、本地内存 SQLite 迁移幂等执行（重复两次仅 1 行 `empty`）、语言策略与默认子菜单解析断言全过；`npm run build` 因沙箱 safe-delete 批量删除阈值在 Next.js 清理 `.next` 阶段被拦截，非代码编译错误。
+
+## v4.0.8
+
+- Schema：新增用户反馈（客服支持工单）两表 —— `feedback_tickets`（工单：bot_id / user_id / chat_id / username / first_name / content_type / text / file_id / message_id / status `open|replied|closed` / created_time / updated_time）与 `feedback_replies`（工单往来：ticket_id / from_admin / admin_id / admin_username / content_type / text / file_id / message_id / delivery_error / created_time），配套索引 `idx_feedback_tickets_bot_status`、`idx_feedback_tickets_user`、`idx_feedback_replies_ticket`；`prisma/schema.sql` 与 `src/database/bootstrap.ts`（空库自愈 DDL）同步。
+- 数据迁移：权限种子 `feedback:view`（id 900000041）/ `feedback:manage`（900000042），超级管理员授予两项、运营角色仅授予 `feedback:view`；「机器人」分组下新增二级菜单「用户反馈」(/admin/feedback，id 900000040)。纯新建表与种子，无存量数据搬迁。
+- 迁移文件：`prisma/sql-upgrade-v4.0.8.sql`（**2026-12-29 已并入 `sql-upgrade-v4.0.9.sql` 并删除**，见 v4.0.9）（CREATE TABLE/INDEX IF NOT EXISTS + 权限/菜单守卫式插入 + 授权 INSERT OR IGNORE，SQLite 与 D1 共用，整文件幂等可重跑）。按规则 11/12 将未发布的 `sql-upgrade-v4.0.7.sql`（内置指令 `/empty` 字典插入）并入本文件并删除该中间文件 —— 自包含：v4.0.6 及更早的库只执行本文件即可一步升到 v4.0.8。
+- 行为变化：
+  1. **客服支持 / 用户反馈**：机器人「菜单和键盘」的内嵌按钮、自定义键盘按钮新增交互类型「客服支持 / 用户反馈」，指令库自定义指令 `/support` 同源入口。用户点击后机器人发送「客服支持」消息（附「➕ 提交工单」「🗂 我的工单」内嵌按钮）→ 提交工单（一条文字/图片/视频/文件/语音消息即提交，键盘只保留「❌ 取消」）→ 我的工单列表 → 工单详情（补充说明 / 关闭工单 / 返回）。客服在管理后台「机器人 → 用户反馈」按机器人/状态/关键字筛选并回复，回复经机器人送达用户私聊（附「查看工单」按钮，送达结果记录在工单往来）。全部 17 条文案可配置：普通机器人走「机器人默认文案」（`support_*` 键），TGAPI 申请机器人走「消息配置」中英文双语，默认值即产品默认文案。
+  2. **「发送一条消息」附加内嵌按钮**：两个「菜单和键盘」弹窗（机器人管理 / TGAPI 申请）的「消息内嵌按钮」与「自定义键盘」中，交互为「发送一条消息(文本/图文/视频/相册)」时新增开关「添加消息内嵌按钮」，配置界面与「消息内嵌按钮」页签一致（多行多列、URL/点击交互、嵌套子菜单、数量与深度校验），按钮只附加在这一次发送的消息上（相册与内嵌按钮互斥，改为相册后另发一条按钮消息）。
+  3. **文案调整**：机器人管理列表「功能配置」按钮改为「⚙️ 菜单和键盘」，弹窗标题同步。
+- 验证：v4.0.7 业务库副本应用迁移两次（第二次零写入，`PRAGMA integrity_check` = ok，权限 2 条 / 菜单 1 条 / super_admin 授权 2 项 / operator 授权 1 项就位，`empty` 指令字典 1 行）；`npx tsc --noEmit`、全项目 ESLint、`npm run build` 通过；`scripts/test-support-flow.ts`（内存模拟 Telegram API 全链路：入口消息 → 提交/取消 → 列表/详情/补充/关闭 → 后台回复送达 → 附加内嵌按钮回调路由与子菜单导航）全过；管理后台「用户反馈」页经真实 HTTP 表单提交实测（详情与往来展示、回复、关闭、重新打开、删除四个 server action 全部生效；沙盒无 Telegram 网络，回复按「已记录、送达失败」如实落库并在页面展示原因；未登录调用被拒、媒体预览接口鉴权生效）；两个「菜单和键盘」弹窗经无头浏览器实测（机器人管理 / TGAPI 申请 × 消息内嵌按钮 / 自定义键盘四处的「添加消息内嵌按钮」开关与附加按钮编辑器均正常渲染，页面无运行时错误）。
+
+## v4.0.9
+
+- Schema：`feedback_tickets` 新增两列 —— `bot_name`（接收工单的机器人名称，提交时记录，机器人改名/删除后仍可追溯）、`phone`（用户手机号，能获取到时记录：TGAPI 申请机器人的申请记录，或用户在私聊中向机器人共享过的号码；否则为 NULL）。其余结构无变化；i18n 文案全部存放于 `bots.config` JSON（`textsI18n` / `tgapi.texts.<lang>`），不新增表/列，不产生额外 D1/KV 读写。
+- 数据迁移：无需数据搬迁；既有工单两列为 NULL（管理端机器人名称回落机器人表当前名称，手机号显示「—」）。
+- 迁移文件：`prisma/sql-upgrade-v4.0.9.sql`。按规则 11/12 将未发布的 `sql-upgrade-v4.0.8.sql`（/empty 指令字典、用户反馈两表、权限 / 角色授权 / 后台菜单）并入本文件并删除该中间文件 —— 自包含：v4.0.7 及更早的库只执行本文件即可一步升到 v4.0.9。文件内工单表按 v4.0.8 结构建表后以裸 `ALTER TABLE ... ADD COLUMN` 补两列（规则 3：新建库与既有库逐字执行均可通过；D1 侧由部署工作流 `scripts/d1-upgrade-filter.mjs` 剔除远端已存在的列，本地 SQLite 由应用启动时 `ensureAppSchema` / `ensureFeedbackTables` 的 `PRAGMA table_info` 列探测补齐）。
+- 部署：`.github/workflows/pages-deploy.yml`（Cloudflare Pages / Workers 双部署类型，OpenNext）随仓库提供；工作流按 `package.json.version` 检测本迁移文件并幂等应用到 D1。
+- 验证：
+  - 迁移：v4.0.7 业务库副本逐字执行本文件（`feedback_tickets` / `feedback_replies` 两表 + 3 个索引新建，两列补齐，权限 2 条 / 菜单 1 条就位，`PRAGMA integrity_check` = ok）；全新库先执行 `prisma/schema.sql` 再执行经 `d1-upgrade-filter.mjs` 过滤后的本文件（两条 ALTER 因远端列已存在被剔除 → 仅守卫式插入生效，零冲突）；v4.0.8 结构库与无工单表库两种远端清单下过滤结果均保留两条 ALTER。
+  - 代码：`npx tsc --noEmit`、全项目 ESLint、`npm run build` 通过；`scripts/smoke-i18n.ts`（注册表完整性、解析与空串语义、追加语言回退链、语言协商顺序、模板渲染、菜单/键盘按钮多语言、TGAPI 文案与平台按钮文案、客服支持文案，46 项）与 `scripts/test-support-flow.ts`（含群内仅引导私聊、工单记录接收机器人名称与共享手机号，43 项）全部通过。

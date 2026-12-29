@@ -1,13 +1,17 @@
 "use client";
 
+import { I18nTextField, makeI18nTextValue } from "@/components/admin/i18n-text-field";
 import { useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, CornerDownRight, Plus, Trash2 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import { GateUnlockSwitches } from "@/components/admin/gate-unlock-switches";
 import {
+  AttachedInlineButtonsEditor,
   ContentEditor,
+  InlineButtonsSwitch,
   uid,
+  type DesignerState,
   type MenuCommandOption,
 } from "@/components/admin/menu-designer-editor";
 import {
@@ -29,6 +33,8 @@ import { InteractionModeSwitches } from "@/components/admin/interaction-mode-swi
 import type { VerificationMethodOption } from "@/components/admin/menu-designer-editor";
 import {
   isValidTgApiPlatformValue,
+  MENU_MAX_BUTTONS_PER_ROW,
+  MENU_MAX_DEPTH,
   TGAPI_MENU_FUNCS,
   TGAPI_PLATFORM_LABELS,
   type MenuButtonAction,
@@ -309,6 +315,17 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
     });
   };
 
+  /** v4.0.8 附加内嵌按钮编辑器的宿主状态（指令库/验证方式/TGAPI 选项沿用本面板） */
+  const attachedButtonsState: Omit<DesignerState, "config" | "selected" | "actions"> = {
+    storageKind: "local",
+    isTgApi,
+    tgapiActionSource: "designer",
+    baseDepth: 1,
+    builtinCommands: state.builtinCommands,
+    customCommands: state.customCommands,
+    verificationMethods: state.verificationMethods ?? [],
+  };
+
   return (
     <div className="mt-3 space-y-3 rounded-lg border border-primary/40 bg-primary/5 p-4">
       <div className="flex items-center justify-between">
@@ -322,14 +339,18 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
         </button>
       </div>
       <div className="grid gap-3 md:grid-cols-2">
-        <div className="space-y-1">
-          <label className="block text-sm font-medium">按钮名称（发送的文本，最长 {CUSTOM_KEYBOARD_TEXT_MAX_LENGTH} 字符）</label>
-          <input
-            value={button.text}
-            onChange={(event) =>
-              update((draft) => void (draft.text = event.target.value.slice(0, CUSTOM_KEYBOARD_TEXT_MAX_LENGTH)))
+        <div className="md:col-span-2">
+          <I18nTextField
+            idPrefix={`kb-button-text-${button.id ?? button.text}`}
+            label={`按钮名称（发送的文本，最长 ${CUSTOM_KEYBOARD_TEXT_MAX_LENGTH} 字符；中文 + 英文，可追加语言）`}
+            rows={1}
+            value={makeI18nTextValue(button.text, { ...(button.textI18n ?? {}) })}
+            onChange={(next) =>
+              update((draft) => {
+                draft.text = next.zh.slice(0, CUSTOM_KEYBOARD_TEXT_MAX_LENGTH);
+                draft.textI18n = Object.keys(next.i18n).length > 0 ? next.i18n : undefined;
+              })
             }
-            className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
           />
         </div>
         <div className="space-y-1">
@@ -544,18 +565,67 @@ function SelectedKeyboardButtonPanel({ state }: { state: KeyboardDesignerState }
 
       {/* 通用机器人：回复内容配置（复用消息内嵌按钮的 ContentEditor） */}
       {action?.type === "reply" ? (
-        <ContentEditor
-          value={action.content ?? { type: "text", text: action.text ?? "", mediaUrl: "", items: [] }}
-          onChange={(content: MenuMessageContent) =>
-            update((draft) => {
-              if (!draft.action) draft.action = { type: "reply" };
-              draft.action.content = content;
-              draft.action.text = content.text;
-            })
-          }
-          mediaLabel="图片"
-          storageKind="local"
-        />
+        <>
+          <ContentEditor
+            value={action.content ?? { type: "text", text: action.text ?? "", mediaUrl: "", items: [] }}
+            onChange={(content: MenuMessageContent) =>
+              update((draft) => {
+                if (!draft.action) draft.action = { type: "reply" };
+                draft.action.content = content;
+                draft.action.text = content.text;
+              })
+            }
+            mediaLabel="图片"
+            storageKind="local"
+          />
+          {/* v4.0.8 添加消息内嵌按钮：仅附在该键盘按钮发送的这一条消息上，配置与「消息内嵌按钮」TAB 同一编辑器 */}
+          <InlineButtonsSwitch
+            checked={Boolean(action.inlineButtons)}
+            onCheckedChange={(checked) =>
+              update((draft) => {
+                if (!draft.action) draft.action = { type: "reply" };
+                if (checked) draft.action.inlineButtons = { rows: [] };
+                else delete draft.action.inlineButtons;
+              })
+            }
+          />
+          {action.inlineButtons ? (
+            <AttachedInlineButtonsEditor
+              state={attachedButtonsState}
+              node={action.inlineButtons}
+              onChange={(next) =>
+                update((draft) => {
+                  if (!draft.action) draft.action = { type: "reply" };
+                  draft.action.inlineButtons = next;
+                })
+              }
+              levelName={
+                <>
+                  消息内嵌按钮布局
+                  <span className="text-sm font-normal text-muted-foreground">
+                    （附在该条消息底部；每行最多 {MENU_MAX_BUTTONS_PER_ROW} 个按钮，最多 {MENU_MAX_DEPTH} 层）
+                  </span>
+                </>
+              }
+            />
+          ) : null}
+        </>
+      ) : null}
+
+      {/* v4.0.8 客服支持 / 用户反馈（工单）：与消息内嵌按钮同一交互说明 */}
+      {action?.type === "support" ? (
+        <div className="rounded-md border border-primary/30 bg-primary/5 p-3 text-xs leading-relaxed text-foreground/80">
+          <p className="font-medium">💬 客服支持 / 用户反馈（工单）</p>
+          <p className="mt-1">
+            点击键盘按钮后机器人发送客服支持消息（附「提交工单」「我的工单」内嵌按钮）：用户发送一条消息即提交工单，
+            客服在管理后台「机器人 → 用户反馈」中回复，回复内容由机器人直接发送到该用户的私聊。
+            按钮名称可自定义（如「客服支持」「用户反馈」），消息标题跟随按钮名称。
+          </p>
+          <p className="mt-1 text-muted-foreground">
+            消息文案可配置：普通机器人在「📝 机器人默认文案」中的客服支持各项（默认即图示文案）；
+            TGAPI 申请机器人在「消息配置」中按中英文配置。
+          </p>
+        </div>
       ) : null}
 
       {/* 通用机器人：执行指令 */}
@@ -872,6 +942,10 @@ export function buildKeyboardActionForType(
     return {
       action: { type: "reply", text: "你好！", content: { type: "text", text: "你好！", mediaUrl: "", items: [] } },
     };
+  }
+  // v4.0.8 客服支持 / 用户反馈（工单）：无额外按钮级字段，文案走机器人文案配置
+  if (type === "support") {
+    return { action: { type: "support" } };
   }
   if (type === "command") {
     return { action: { type: "command", target: "" } };

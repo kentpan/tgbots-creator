@@ -9,6 +9,8 @@ import {
   type CheckinPointsRow,
 } from "@/database/operations";
 import type { CheckinFeatureConfig, BotFeatureConfig } from "@/services/bot-feature-config";
+import type { BotTextResolver } from "@/services/bot-messages";
+import { botText, replyText, requireBotText } from "./i18n";
 
 /**
  * 群管家套件 · 签到积分（v3.0.6）
@@ -42,35 +44,40 @@ export function resolveGroupOpsGate(
   panel: "checkin" | "keywords" | "moderation",
 ): string | null {
   if (ctx.botId === undefined || !ctx.botFeature) {
-    return "⚠️ 该功能暂未启用。";
+    return botText(ctx, "go_gate_disabled");
   }
   if (!ctx.botFeature[panel]?.enabled) {
-    return "⚠️ 本机器人未开启该功能面板：请联系管理员在后台「功能配置」中开启。";
+    return botText(ctx, "go_gate_panel_off");
   }
   return null;
 }
 
 function displayName(ctx: BotContext): string {
   const from = ctx.from;
-  if (!from) return "用户";
+  if (!from) return "";
   return [from.first_name, from.last_name].filter(Boolean).join(" ") || String(from.id);
 }
 
-function pointsRowText(row: CheckinPointsRow, medal?: string): string {
-  const streakPart = row.streak > 1 ? `（连续 ${row.streak} 天，最佳 ${row.bestStreak} 天）` : "";
-  return `${medal ? `${medal} ` : ""}${row.firstName || row.username || `用户 ${row.userId}`}：${row.points} 分${streakPart}`;
+function pointsRowText(row: CheckinPointsRow, medal: string | undefined, t: BotTextResolver): string {
+  return t("go_rank_line", {
+    medal: medal ?? "",
+    name: row.firstName || row.username || t("go_rank_user_fallback", { id: String(row.userId) }),
+    points: row.points,
+    streak: row.streak > 1 ? row.streak : "",
+    best: row.bestStreak,
+  });
 }
 
 /** /checkin — 每日签到 */
 export async function cmdCheckin(ctx: BotContext): Promise<void> {
   const gate = resolveGroupOpsGate(ctx, "checkin");
   if (gate) {
-    await ctx.reply(gate);
+    if (gate.trim()) await ctx.reply(gate);
     return;
   }
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 签到仅在群组中可用。");
+    await replyText(ctx, "go_checkin_group_only");
     return;
   }
   if (!ctx.from) return;
@@ -90,93 +97,94 @@ export async function cmdCheckin(ctx: BotContext): Promise<void> {
     maxStreakBonus: Math.max(0, config.maxStreakBonus),
   });
   if (result.already) {
-    await ctx.reply(
-      `📅 你今天已经签到过啦（${day}）。\n\n• 当前积分：${result.points}\n• 连续签到：${result.streak} 天`,
-    );
+    await replyText(ctx, "go_checkin_already", { day, points: result.points, streak: result.streak });
     return;
   }
-  await ctx.reply(
-    `✅ 签到成功（${day}）！\n\n` +
-      `• 今日获得：+${result.awarded} 分${result.awarded > config.basePoints ? `（含连续奖励 +${result.awarded - config.basePoints}）` : ""}\n` +
-      `• 当前积分：${result.points}\n` +
-      `• 连续签到：${result.streak} 天${result.streak >= 3 ? " 🔥" : ""}`,
-  );
+  await replyText(ctx, "go_checkin_done", {
+    day,
+    awarded: result.awarded,
+    bonus: result.awarded > config.basePoints ? result.awarded - config.basePoints : "",
+    points: result.points,
+    streak: result.streak,
+    fire: result.streak >= 3 ? "1" : "",
+  });
 }
 
 /** /points — 查询个人积分 */
 export async function cmdPoints(ctx: BotContext): Promise<void> {
   const gate = resolveGroupOpsGate(ctx, "checkin");
   if (gate) {
-    await ctx.reply(gate);
+    if (gate.trim()) await ctx.reply(gate);
     return;
   }
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 积分查询仅在群组中可用。");
+    await replyText(ctx, "go_points_group_only");
     return;
   }
   if (!ctx.from) return;
   const row = await getCheckinPointsRow(ctx.botId!, BigInt(chat.id), BigInt(ctx.from.id));
   if (!row) {
-    await ctx.reply("📊 你还没有积分记录，发送「签到」或 /checkin 开始积累积分。");
+    await replyText(ctx, "go_points_empty");
     return;
   }
-  await ctx.reply(
-    `📊 ${displayName(ctx)} 的积分\n\n` +
-      `• 积分：${row.points}\n` +
-      `• 连续签到：${row.streak} 天\n` +
-      `• 最佳连续：${row.bestStreak} 天\n` +
-      `• 最近签到：${row.lastDay ?? "—"}`,
-  );
+  await replyText(ctx, "go_points", {
+    name: displayName(ctx),
+    points: row.points,
+    streak: row.streak,
+    best: row.bestStreak,
+    last: row.lastDay ?? "—",
+  });
 }
 
 /** /rank — 本群积分排行 */
 export async function cmdRank(ctx: BotContext): Promise<void> {
   const gate = resolveGroupOpsGate(ctx, "checkin");
   if (gate) {
-    await ctx.reply(gate);
+    if (gate.trim()) await ctx.reply(gate);
     return;
   }
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 排行榜仅在群组中可用。");
+    await replyText(ctx, "go_rank_group_only");
     return;
   }
   const rows = await listTopPoints(ctx.botId!, BigInt(chat.id), 10);
   if (rows.length === 0) {
-    await ctx.reply("🏆 暂无积分数据，发送「签到」抢沙发。");
+    await replyText(ctx, "go_rank_empty");
     return;
   }
   const medals = ["🥇", "🥈", "🥉"];
-  const lines = rows.map((row, index) => pointsRowText(row, medals[index]));
-  await ctx.reply(`🏆 积分排行榜\n\n${lines.join("\n")}`);
+  const t = requireBotText(ctx);
+  const lines = rows.map((row, index) => pointsRowText(row, medals[index], t));
+  await replyText(ctx, "go_rank", { lines: lines.join("\n") });
 }
 
 /** /addpoints — 管理员调整积分（回复目标消息，支持负数扣减） */
 export async function cmdAddPoints(ctx: BotContext): Promise<void> {
   const gate = resolveGroupOpsGate(ctx, "checkin");
   if (gate) {
-    await ctx.reply(gate);
+    if (gate.trim()) await ctx.reply(gate);
     return;
   }
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 该指令仅在群组中可用，且需要对目标用户的消息回复使用。");
+    await replyText(ctx, "cmd_mod_group_only");
     return;
   }
   const target = ctx.message?.reply_to_message?.from;
   if (!target || target.is_bot) {
-    await ctx.reply("⚠️ 请先回复目标用户的消息，再使用：/addpoints [±积分]（如 /addpoints 50 或 /addpoints -10）");
+    await replyText(ctx, "go_addpoints_need_reply");
     return;
   }
   const argText = typeof ctx.match === "string" ? ctx.match.trim() : "";
   const delta = Number(argText);
   if (!Number.isFinite(delta) || delta === 0) {
-    await ctx.reply("⚠️ 积分增量无效：/addpoints [±积分]（如 /addpoints 50 或 /addpoints -10）");
+    await replyText(ctx, "go_addpoints_invalid");
     return;
   }
   if (!(await isGroupOpsAdmin(ctx))) {
-    await ctx.reply("⚠️ 该指令仅群管理员可用。");
+    await replyText(ctx, "go_admin_only");
     return;
   }
   const row = await adjustPoints({
@@ -187,9 +195,11 @@ export async function cmdAddPoints(ctx: BotContext): Promise<void> {
     firstName: [target.first_name, target.last_name].filter(Boolean).join(" ") || null,
     delta: Math.trunc(delta),
   });
-  await ctx.reply(
-    `✅ 已调整 ${[target.first_name, target.last_name].filter(Boolean).join(" ") || target.id} 的积分 ${delta > 0 ? "+" : ""}${Math.trunc(delta)}，当前 ${row?.points ?? 0} 分。`,
-  );
+  await replyText(ctx, "go_addpoints_done", {
+    name: [target.first_name, target.last_name].filter(Boolean).join(" ") || String(target.id),
+    delta: `${delta > 0 ? "+" : ""}${Math.trunc(delta)}`,
+    points: row?.points ?? 0,
+  });
 }
 
 /**

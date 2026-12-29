@@ -5,6 +5,7 @@ import { loadGroupSettingsForChat, resolveDesignatedBot, resolveJoinVerify } fro
 import { createJoinRequest, wasRecentlyApprovedForUserChat } from "@/database/operations";
 import { generateVerificationToken } from "@/utils/crypto";
 import { autoApproveUser } from "@/services/approval";
+import { requireBotText } from "../handlers/i18n";
 
 /**
  * 加群验证 Composer（grammy Composer 模块化，机器人实例按 botId 装配）：
@@ -122,7 +123,7 @@ export function createJoinVerifyComposer(botId: bigint): Composer<BotContext> {
       userChatId: joinRequest.user_chat_id,
     };
 
-    const result = await bootstrapJoinVerification(ctx.api, userWithChat, chat, "telegram", botId, {
+    const result = await bootstrapJoinVerification(ctx.api, userWithChat, chat, "telegram", botId, requireBotText(ctx), {
       settings,
       resolved,
       requestDate: new Date(joinRequest.date * 1000),

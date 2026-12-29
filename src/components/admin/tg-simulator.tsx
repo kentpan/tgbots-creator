@@ -20,6 +20,7 @@ import {
   type MenuTemplateVars,
 } from "@/services/menu-config";
 import { renderBotTextVars } from "@/services/bot-messages";
+import { SUPPORT_TEXT_DEFAULTS } from "@/services/support-texts";
 import type {
   CustomKeyboardButton,
   CustomKeyboardConfig,
@@ -35,9 +36,46 @@ interface SimMessage {
   tone?: "info" | "error";
   /** 消息创建时的客户端时间（HH:mm）；创建后固定，避免重渲染时变化 */
   time: string;
+  /** v4.0.8 该条机器人消息底部附带的内嵌按钮（「发送一条消息」附加的消息内嵌按钮） */
+  inlineButtons?: MenuNode;
+  /** v4.0.8 附带内嵌按钮内的子菜单导航历史（同一消息内切换，对应真实端 ctx.menu.nav/back） */
+  inlineHistory?: MenuNode[];
 }
 
 const NAME_COLORS = ["#e17076", "#faa774", "#a695e7", "#7bc862", "#6ec9cb", "#65aadd", "#ee7aae"];
+
+/**
+ * v4.0.8 客服支持 / 用户反馈仿真：真实端发送客服支持消息并附「提交工单」「我的工单」
+ * 两个内嵌按钮（文案取产品默认值；工单提交/列表在真实端完成，仿真屏仅提示语义）。
+ */
+export const SIM_SUPPORT_BUTTONS: MenuNode = {
+  rows: [
+    {
+      id: "sim-support-submit",
+      buttons: [
+        {
+          id: "sim-support-submit-btn",
+          text: SUPPORT_TEXT_DEFAULTS.submitLabel,
+          action: { type: "reply", text: "（真实端：进入提交工单流程 —— 键盘只保留「取消」按钮，发送一条消息即提交工单）" },
+        },
+      ],
+    },
+    {
+      id: "sim-support-list",
+      buttons: [
+        {
+          id: "sim-support-list-btn",
+          text: SUPPORT_TEXT_DEFAULTS.ticketsLabel,
+          action: { type: "reply", text: "（真实端：显示你提交过的工单列表，可查看详情 / 补充说明 / 关闭工单）" },
+        },
+      ],
+    },
+  ],
+};
+
+export function simulateSupportWelcomeText(title: string): string {
+  return `${title || SUPPORT_TEXT_DEFAULTS.title}\n\n${SUPPORT_TEXT_DEFAULTS.welcome}`;
+}
 
 function nameColor(name: string): string {
   let hash = 0;
@@ -332,7 +370,13 @@ export interface TgSimulatorHandle {
   /** 向指定消息流追加一条消息（group=群组聊天，dm=与机器人的私聊）；返回消息 id（供 patchMessage 编辑，对应真实端 editMessageText） */
   appendMessage: (
     target: "group" | "dm",
-    message: { from: "bot" | "user" | "system"; text: string; tone?: "info" | "error" },
+    message: {
+      from: "bot" | "user" | "system";
+      text: string;
+      tone?: "info" | "error";
+      /** v4.0.8 机器人消息底部附带的内嵌按钮（宿主按按钮配置传入，随消息渲染） */
+      inlineButtons?: MenuNode;
+    },
   ) => number;
   /** 编辑指定消息（对应真实端 editMessageText：登录进度消息 → 结果消息） */
   patchMessage: (
@@ -400,6 +444,9 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
           sender: message.from === "user" ? "我" : message.from === "system" ? "system" : botName,
           content: { type: "text", text: message.text, mediaUrl: "", items: [] },
           ...(message.tone ? { tone: message.tone } : {}),
+          ...(message.inlineButtons && message.inlineButtons.rows.length > 0
+            ? { inlineButtons: message.inlineButtons }
+            : {}),
           time: nowTime(),
         };
         if (target === "dm") setDmMessages((prev) => [...prev, entry]);
@@ -527,7 +574,7 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
     });
   };
 
-  const handleButtonClick = async (button: MenuButton): Promise<void> => {
+  const handleButtonClick = async (button: MenuButton, host?: { messageId: number }): Promise<void> => {
     if (pressed) return;
     setPressed(button.id);
     setTimeout(() => setPressed(null), 250);
@@ -546,6 +593,7 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
       });
     }
     if (
+      !host &&
       action.backAfterAction !== false &&
       nodeId !== "root" &&
       action.type !== "submenu" &&
@@ -563,13 +611,34 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
       });
     }
     if (action.type === "submenu") {
-      if (button.submenu) {
-        history.current.push(nodeId);
-        onNodeNavigate(button.id);
+      if (!button.submenu) return;
+      if (host) {
+        // v4.0.8 附带内嵌按钮内的子菜单：在同一消息内切换按钮（对应真实端 ctx.menu.nav）
+        const current = (isPrivate ? dmMessages : messages).find((item) => item.id === host.messageId);
+        patchStream(isPrivate ? "dm" : "group", host.messageId, {
+          inlineHistory: [...(current?.inlineHistory ?? []), current?.inlineButtons].filter(
+            (node): node is MenuNode => Boolean(node),
+          ),
+          inlineButtons: button.submenu,
+        });
+        return;
       }
+      history.current.push(nodeId);
+      onNodeNavigate(button.id);
       return;
     }
     if (action.type === "back") {
+      if (host) {
+        const current = (isPrivate ? dmMessages : messages).find((item) => item.id === host.messageId);
+        const navHistory = [...(current?.inlineHistory ?? [])];
+        const previous = navHistory.pop();
+        if (!previous) return;
+        patchStream(isPrivate ? "dm" : "group", host.messageId, {
+          inlineHistory: navHistory,
+          inlineButtons: previous,
+        });
+        return;
+      }
       const target = history.current.pop() ?? "root";
       onNodeNavigate(target);
       return;
@@ -588,7 +657,25 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
         action.content && (action.content.type !== "text" || text)
           ? { ...action.content, text: renderMenuTemplate(text, vars) }
           : { type: "text", text: renderMenuTemplate(text, vars) || "（未配置回复内容）", mediaUrl: "", items: [] };
-      appendMessage({ from: "bot", sender: botName, content });
+      appendMessage({
+        from: "bot",
+        sender: botName,
+        content,
+        // v4.0.8 该条消息附带的消息内嵌按钮（仅附在这条消息底部）
+        ...(action.inlineButtons && action.inlineButtons.rows.length > 0
+          ? { inlineButtons: action.inlineButtons }
+          : {}),
+      });
+      return;
+    }
+    if (action.type === "support") {
+      // v4.0.8 客服支持 / 用户反馈：真实端发送客服支持消息 + 「提交工单」「我的工单」内嵌按钮
+      appendMessage({
+        from: "bot",
+        sender: botName,
+        content: { type: "text", text: simulateSupportWelcomeText(button.text), mediaUrl: "", items: [] },
+        inlineButtons: SIM_SUPPORT_BUTTONS,
+      });
       return;
     }
     if (action.type === "command") {
@@ -958,6 +1045,14 @@ export const TgSimulator = forwardRef<TgSimulatorHandle, TgSimulatorProps>(funct
                   </p>
                 )}
               </div>
+              {/* v4.0.8 该条消息附带的消息内嵌按钮（「发送一条消息」附加；子菜单在同一消息内切换） */}
+              {!outgoing && message.inlineButtons && message.inlineButtons.rows.length > 0 ? (
+                <MenuKeyboard
+                  node={message.inlineButtons}
+                  pressedId={pressed}
+                  onButtonClick={(button) => void handleButtonClick(button, { messageId: message.id })}
+                />
+              ) : null}
               <p
                 className={`mt-0.5 text-right text-sm ${
                   outgoing ? "text-[#4f8a55]" : "text-[#3b4a54]/70"

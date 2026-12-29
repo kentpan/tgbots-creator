@@ -13,8 +13,9 @@ import { generateVerificationToken, generateJoinCode } from "@/utils/crypto";
 import { htmlEscape } from "@/utils/html";
 import { utcnow } from "@/utils/time";
 import { InlineKeyboard, type Api } from "grammy";
-import { CODE_SELF_DEFAULT_PROMPT, sendCodeSelfPrompt } from "../verification-prompt";
-import { BOT_TEXT_DEFAULTS, renderBotTextVars, type BotTextVars } from "@/services/bot-messages";
+import { sendCodeSelfPrompt } from "../verification-prompt";
+import type { BotTextResolver } from "@/services/bot-messages";
+import { requireBotText } from "./i18n";
 import { JOIN_PROMPT_CALLBACK_PREFIX, muteAndSendGroupPrompt, type JoinPromptCustomization } from "./group-verification";
 import { parseBotMenuConfig, renderMenuTemplate } from "@/services/menu-config";
 import { approveTelegramJoinRequest } from "@/services/approval";
@@ -129,6 +130,7 @@ async function bootstrapGroupVerification(
   runtime: RuntimeSettings,
   settings: NonNullable<Awaited<ReturnType<typeof getGroupSettings>>>,
   resolved: ResolvedJoinVerify,
+  t: BotTextResolver,
   botId?: bigint | null,
 ): Promise<BootstrapResult> {
   // 幂等守卫：同一用户同群已有未完成会话（抖动/重复投递）不重复创建会话、不重复发群内消息
@@ -211,6 +213,7 @@ async function bootstrapGroupVerification(
     settings,
     runtime.baseUrl,
     runtime.verificationButtonText,
+    t,
     customPrompt,
   );
 
@@ -300,28 +303,6 @@ async function buildJoinPromptCustomization(
  * 失败 3 次 → declineChatJoinRequest（评估管道 verification-flow 已实现）。
  * stars 方式：发送星星发票（payload=join_verify:<token>），支付成功事件放行。
  */
-/** v3.0.3：读取 bots.config.texts.dm_join_prompt（申请入群私聊提示）+ 变量取值；
- * 缺失回落默认，置空 = 不发送。变量来自 bots 表（name/username）。 */
-async function resolveDmJoinPrompt(botId?: bigint | null): Promise<{ text: string; vars: BotTextVars }> {
-  let text = BOT_TEXT_DEFAULTS.dm_join_prompt;
-  let vars: BotTextVars = {};
-  try {
-    if (botId) {
-      const { getBot } = await import("@/database/operations");
-      const botRow = await getBot(botId);
-      if (botRow) {
-        vars = { botName: botRow.name, botUsername: botRow.username ?? null };
-        const parsed = JSON.parse(botRow.config || "{}") as { texts?: Record<string, unknown> };
-        const value = parsed.texts?.dm_join_prompt;
-        if (typeof value === "string") text = value;
-      }
-    }
-  } catch {
-    /* 配置读取失败回落默认文案 */
-  }
-  return { text: renderBotTextVars(text, vars), vars };
-}
-
 async function bootstrapDmVerification(
   api: Api,
   user: JoinVerificationUser,
@@ -330,8 +311,8 @@ async function bootstrapDmVerification(
   runtime: RuntimeSettings,
   settings: Awaited<ReturnType<typeof getGroupSettings>>,
   resolved: ResolvedJoinVerify,
-  requestDate?: Date,
-  botId?: bigint | null,
+  requestDate: Date | undefined,
+  t: BotTextResolver,
 ): Promise<BootstrapResult> {
   // 同一 Telegram update 重投（date 相同）保持幂等；真实再次申请（date 更新）
   // 必须创建新 token 和 attempts=0 的新会话，不能继承上次输错次数。
@@ -349,19 +330,20 @@ async function bootstrapDmVerification(
     try {
       if (existingPending.method === "code_self" && existingPending.expectedCode) {
         // v3.0.3：提示文案 NULL = 未配置回落默认；空串 = 用户选择不发送
-        const promptText = settings?.promptText ?? CODE_SELF_DEFAULT_PROMPT;
+        const promptText = settings?.promptText ?? t("group_prompt_default");
         if (promptText.trim()) {
           const delivery = await sendCodeSelfPrompt(api, targetChatId, {
             promptText,
             code: existingPending.expectedCode,
             expiresAt: existingPending.expiresAt,
             contextLabel: `${requestType} retry`,
+            t,
           });
           promptDelivered = delivery.delivered;
         }
       } else if (existingPending.method === "code_api") {
         // v3.0.3：重投的 chat_join_request 同样发送入群私聊提示（文案可配置、置空不发）
-        const joinPrompt = (await resolveDmJoinPrompt(botId)).text.trim();
+        const joinPrompt = t("dm_join_prompt").trim();
         if (joinPrompt) {
           try {
             await api.sendMessage(targetChatId, joinPrompt, {
@@ -465,7 +447,7 @@ async function bootstrapDmVerification(
     // 就地直接输码 —— 真实 APP 等价于仿真屏的「自动跳转机器人私聊」视图切换）。
     // 文案 = bots.config.texts.dm_join_prompt（文案配置中心可自定义），置空 = 不发送。
     const targetChatId = user.userChatId ?? user.id;
-    const joinPrompt = (await resolveDmJoinPrompt(botId)).text.trim();
+    const joinPrompt = t("dm_join_prompt").trim();
     if (!joinPrompt) {
       console.log(
         `code_api verification session ready: user ${user.id} chat ${chat.id} ` +
@@ -496,7 +478,7 @@ async function bootstrapDmVerification(
   // code_self：私聊发送自生成的入群验证码（直接输入，不要求回复提示消息）
   // v3.0.3：提示文案 NULL = 未配置回落默认；空串 = 用户选择不发送
   if (useSelfCode && joinCode) {
-    const promptText = settings?.promptText ?? CODE_SELF_DEFAULT_PROMPT;
+    const promptText = settings?.promptText ?? t("group_prompt_default");
     if (!promptText.trim()) {
       console.log(
         `code_self prompt skipped (prompt_text empty = do-not-send): user ${user.id} chat ${chat.id}`,
@@ -509,6 +491,7 @@ async function bootstrapDmVerification(
       code: joinCode,
       expiresAt,
       contextLabel: requestType,
+      t,
     });
     return { created: true, promptDelivered: delivery.delivered, method: "code_self" };
   }
@@ -518,8 +501,7 @@ async function bootstrapDmVerification(
   const keyboard = new InlineKeyboard().webApp(runtime.verificationButtonText, webAppUrl);
 
   try {
-    const chatTitle = htmlEscape(chat.title ?? "群组");
-    const welcomeText = `欢迎加入群组${chatTitle}！请点击下方链接完成人机验证`;
+    const welcomeText = t("join_captcha_dm_prompt", { title: htmlEscape(chat.title ?? t("join_default_group_title")) });
     const targetChatId = user.userChatId ?? user.id;
     await api.sendMessage(targetChatId, welcomeText, { reply_markup: keyboard });
     console.log(`Verification message sent to chat ${targetChatId} (user ${user.id}, ${requestType})`);
@@ -550,6 +532,8 @@ export async function bootstrapJoinVerification(
   chat: JoinVerificationChat,
   requestType: "telegram" | "direct",
   botId: bigint,
+  /** v4.0.9 i18n：按新成员语言解析文案（调用方按更新上下文创建） */
+  t: BotTextResolver,
   preloaded?: {
     settings: Awaited<ReturnType<typeof loadGroupSettingsForChat>>;
     resolved: ResolvedJoinVerify;
@@ -575,7 +559,7 @@ export async function bootstrapJoinVerification(
 
   if (dmChannel) {
     return bootstrapDmVerification(
-      api, user, chat, requestType, runtime, settings, resolved, preloaded?.requestDate, botId,
+      api, user, chat, requestType, runtime, settings, resolved, preloaded?.requestDate, t,
     );
   }
   if (!settings) {
@@ -592,11 +576,11 @@ export async function bootstrapJoinVerification(
           `${approval.error ?? "unknown"} — falling back to DM verification`,
       );
       return bootstrapDmVerification(
-        api, user, chat, requestType, runtime, settings, resolved, preloaded?.requestDate, botId,
+        api, user, chat, requestType, runtime, settings, resolved, preloaded?.requestDate, t,
       );
     }
   }
-  return bootstrapGroupVerification(api, user, chat, requestType, runtime, settings, resolved, botId);
+  return bootstrapGroupVerification(api, user, chat, requestType, runtime, settings, resolved, t, botId);
 }
 
 /**
@@ -680,7 +664,7 @@ export async function handleChatMemberUpdate(ctx: BotContext, botId: bigint): Pr
     console.log(`[join-verify] direct mode: user=${user.id} joined chat=${chat.id}; no verification required`);
     return;
   }
-  const result = await bootstrapJoinVerification(ctx.api, user, chat, "direct", botId);
+  const result = await bootstrapJoinVerification(ctx.api, user, chat, "direct", botId, requireBotText(ctx));
   if (!result) {
     console.log(
       `Direct join into chat ${chat.id} without join-verify config (bot #${botId}): ` +

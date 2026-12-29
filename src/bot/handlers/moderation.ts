@@ -8,6 +8,7 @@ import {
   type BadwordRow,
 } from "@/database/operations";
 import type { BotFeatureConfig, ModerationFeatureConfig } from "@/services/bot-feature-config";
+import { botText, replyText as replyBotText, requireBotText } from "./i18n";
 import { resolveGroupOpsGate, isGroupOpsAdmin } from "./checkin";
 
 /**
@@ -123,7 +124,7 @@ export function registerBadwordModeration(bot: Bot<BotContext>, feature?: BotFea
     }
     const offender = ctx.from
       ? `@${ctx.from.username ?? ([ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || ctx.from.id)}`
-      : "该用户";
+      : botText(ctx, "bad_offender_fallback");
     let deleted = false;
     if ((config.action === "delete" || config.action === "both") && ctx.msg) {
       try {
@@ -136,12 +137,16 @@ export function registerBadwordModeration(bot: Bot<BotContext>, feature?: BotFea
     if (config.action === "warn" || config.action === "both") {
       const warnText =
         config.warnText?.trim() ||
-        `⚠️ ${offender} 的消息包含违规内容，已被${deleted ? "移除" : "记录"}。请遵守群规。`;
+        botText(ctx, "bad_warn_default", { offender, action: botText(ctx, deleted ? "bad_action_removed" : "bad_action_logged") });
+      const fullWarn = hit.note ? `${warnText}${botText(ctx, "bad_warn_note_suffix", { note: hit.note })}` : warnText;
+      if (!fullWarn.trim()) return;
       await ctx
-        .reply(hit.note ? `${warnText}\n（规则备注：${hit.note}）` : warnText, {
+        .reply(fullWarn, {
           link_preview_options: { is_disabled: true },
         })
-        .catch(() => undefined);
+        .catch((error: unknown) => {
+          console.warn(`[moderation] failed to send warning in chat ${String(ctx.chat?.id)}:`, error);
+        });
     } else if (!deleted) {
       console.warn(
         `[moderation] 命中违规词但未配置删除权限/动作（chat=${ctx.chat.id} rule=#${hit.id}）`,
@@ -157,26 +162,21 @@ export function registerBadwordModeration(bot: Bot<BotContext>, feature?: BotFea
 export async function cmdAddBadword(ctx: BotContext): Promise<void> {
   const gate = resolveGroupOpsGate(ctx, "moderation");
   if (gate) {
-    await ctx.reply(gate);
+    if (gate.trim()) await ctx.reply(gate);
     return;
   }
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 违规词规则按群组维护，请在群组中使用 /addbad。");
+    await replyBotText(ctx, "bad_group_only_add");
     return;
   }
   if (!(await isGroupOpsAdmin(ctx))) {
-    await ctx.reply("⚠️ 该指令仅群管理员可用。");
+    await replyBotText(ctx, "go_admin_only");
     return;
   }
   const raw = typeof ctx.match === "string" ? ctx.match.trim() : "";
   if (!raw) {
-    await ctx.reply(
-      "⚠️ 用法：/addbad 违规词 [备注]\n\n" +
-        "• 默认子串匹配（忽略大小写）\n" +
-        "• 正则：以 re: 前缀书写，如 /addbad re:(加|卖)微[信药] 引流广告\n" +
-        "• 生效需机器人具备「删除消息」管理员权限（按配置动作执行）",
-    );
+    await replyBotText(ctx, "bad_add_usage");
     return;
   }
   const parts = raw.split(/\s+/, 2);
@@ -190,28 +190,28 @@ export async function cmdAddBadword(ctx: BotContext): Promise<void> {
     note,
   });
   invalidateBadwordCache(ctx.botId);
-  await ctx.reply(`✅ 违规词 #${row?.id ?? "?"} 已添加：${pattern}${note ? `（备注：${note}）` : ""}`);
+  await replyBotText(ctx, "bad_add_done", { id: row?.id ?? "?", pattern, note: note ?? "" });
 }
 
 /** /delbad — 删除违规词（管理员） */
 export async function cmdDeleteBadword(ctx: BotContext): Promise<void> {
   const gate = resolveGroupOpsGate(ctx, "moderation");
   if (gate) {
-    await ctx.reply(gate);
+    if (gate.trim()) await ctx.reply(gate);
     return;
   }
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 违规词规则按群组维护，请在群组中使用 /delbad。");
+    await replyBotText(ctx, "bad_group_only_del");
     return;
   }
   if (!(await isGroupOpsAdmin(ctx))) {
-    await ctx.reply("⚠️ 该指令仅群管理员可用。");
+    await replyBotText(ctx, "go_admin_only");
     return;
   }
   const arg = typeof ctx.match === "string" ? ctx.match.trim() : "";
   if (!arg) {
-    await ctx.reply("⚠️ 用法：/delbad 违规词 或 /delbad #ID（先用 /listbad 查看）");
+    await replyBotText(ctx, "bad_del_usage");
     return;
   }
   await ensureGroupOpsTables();
@@ -219,7 +219,7 @@ export async function cmdDeleteBadword(ctx: BotContext): Promise<void> {
     const id = BigInt(arg.replace("#", ""));
     const ok = await deleteBadword(ctx.botId!, id);
     invalidateBadwordCache(ctx.botId);
-    await ctx.reply(ok ? `✅ 已删除违规词 #${String(id)}。` : `⚠️ 未找到违规词 #${String(id)}（用 /listbad 查看）。`);
+    await replyBotText(ctx, ok ? "bad_del_done" : "bad_del_not_found", { id: String(id) });
     return;
   }
   const rows = await listEnabledBadwords(ctx.botId!, BigInt(chat.id), { includeDisabled: true });
@@ -227,24 +227,24 @@ export async function cmdDeleteBadword(ctx: BotContext): Promise<void> {
     (row) => row.chatId === BigInt(chat.id) && row.pattern.toLowerCase() === arg.toLowerCase(),
   );
   if (!target) {
-    await ctx.reply(`⚠️ 本群没有违规词「${arg}」（用 /listbad 查看）。`);
+    await replyBotText(ctx, "bad_del_pattern_missing", { pattern: arg });
     return;
   }
   await deleteBadword(ctx.botId!, target.id);
   invalidateBadwordCache(ctx.botId);
-  await ctx.reply(`✅ 已删除违规词「${target.pattern}」。`);
+  await replyBotText(ctx, "bad_del_pattern_done", { pattern: target.pattern });
 }
 
 /** /listbad — 查看本群违规词 */
 export async function cmdListBadwords(ctx: BotContext): Promise<void> {
   const gate = resolveGroupOpsGate(ctx, "moderation");
   if (gate) {
-    await ctx.reply(gate);
+    if (gate.trim()) await ctx.reply(gate);
     return;
   }
   const chat = ctx.chat;
   if (!chat || (chat.type !== "group" && chat.type !== "supergroup")) {
-    await ctx.reply("⚠️ 违规词规则按群组维护，请在群组中使用 /listbad。");
+    await replyBotText(ctx, "bad_group_only_list");
     return;
   }
   await ensureGroupOpsTables();
@@ -252,12 +252,16 @@ export async function cmdListBadwords(ctx: BotContext): Promise<void> {
   const local = rows.filter((row) => row.chatId === BigInt(chat.id));
   const global = rows.filter((row) => row.chatId === null);
   if (local.length === 0 && global.length === 0) {
-    await ctx.reply("📋 本群暂无违规词，管理员可用 /addbad 添加。");
+    await replyBotText(ctx, "bad_list_empty");
     return;
   }
+  const t = requireBotText(ctx);
+  const disabled = (row: BadwordRow) => (row.enabled ? "" : "1");
   const lines = [
-    ...local.map((row) => `#${row.id} ${row.pattern}${row.note ? `（${row.note}）` : ""}${row.enabled ? "" : "（停用）"}`),
-    ...global.map((row) => `#${row.id} ${row.pattern}（全局）${row.enabled ? "" : "（停用）"}`),
+    ...local.map((row) =>
+      t("bad_list_line_local", { id: row.id, pattern: row.pattern, note: row.note ?? "", disabled: disabled(row) }),
+    ),
+    ...global.map((row) => t("bad_list_line_global", { id: row.id, pattern: row.pattern, disabled: disabled(row) })),
   ];
-  await ctx.reply(`📋 违规词库\n\n${lines.join("\n")}\n\n删除：/delbad 违规词 或 /delbad #ID`);
+  await replyBotText(ctx, "bad_list", { lines: lines.join("\n") });
 }

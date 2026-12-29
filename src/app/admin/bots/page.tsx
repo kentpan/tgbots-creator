@@ -289,7 +289,7 @@ export default async function BotsPage({
                               type: item.type,
                               scopeLabel: undefined,
                             }))}
-                            trigger="⚙️ 功能配置"
+                            trigger="⚙️ 菜单和键盘"
                             triggerClassName="inline-flex h-8 items-center rounded-md border border-primary/50 px-3 text-sm text-primary hover:bg-primary/10"
                           />
                           <BotRuntimeDialog

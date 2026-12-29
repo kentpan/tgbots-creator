@@ -4,7 +4,8 @@
  * 全部可调参数收敛为 bots.config JSON 的 tgapi 段，由管理后台「TGAPI申请」页面创建/配置。
  *
  * v2.1.7 变更：
- * - 对话文案只支持中文/英文两套（内置双语文案 + 按用户 language_code 自动识别，
+ * - 对话文案内置中文/英文两套（v4.0.9 起可追加语言；按用户 language_code 协商：中文 → 中文，
+ *   其余一律英文，仅在配置了该语言时使用该语言；
  *   v2.1.14 起语言切换为消息内嵌按钮「语言切换」（action.type=language），
  *   不再提供 /language 指令）；文案覆盖从单语言改为按语言（zh/en）覆盖，
  *   旧版扁平 texts 覆盖自动迁移为 zh 覆盖（兼容既有机器人配置）。
@@ -20,9 +21,25 @@ import {
   parseCustomKeyboardConfig,
   type CustomKeyboardConfig,
 } from "@/services/custom-keyboard";
+import { LOCALE_KEY_PATTERN, renderMenuTemplate } from "@/services/menu-config";
+import {
+  BOT_DEFAULT_LOCALE,
+  BOT_SECONDARY_LOCALE,
+  negotiateBotLocale,
+} from "@/services/bot-messages";
+import {
+  flattenSupportTexts,
+  SUPPORT_TEXT_DEFAULTS,
+  SUPPORT_TEXT_DEFAULTS_EN,
+  SUPPORT_TEXT_FIELD_KEYS,
+  type SupportFlatTexts,
+} from "@/services/support-texts";
 
-/** 机器人对话语言（v2.1.7 起仅支持中英文两套） */
-export type TgApiLang = "zh" | "en";
+/**
+ * TGAPI 对话语言：内置 zh/en；v4.0.9 起管理端可追加语言（de 等标准 key），
+ * 运行期按用户 language_code 协商到已配置的语言（中文 → 中文，其余一律英文，除非配置了该语言）。
+ */
+export type TgApiLang = string;
 
 /**
  * 门禁解锁方式（v2.3 星星解锁已移除：类型保留 "stars" 仅为兼容存量字段与运行时类型签名，
@@ -46,7 +63,8 @@ export const TGAPI_APP_PLATFORMS = [
  * 单语言对话文案（v2.2.2 起全量可配置：机器人发出的每一条常规对话消息都在这里，
  * 管理端配置框全部预填内置默认值；{{var}} 槽位在发送时按真实上下文渲染）。
  */
-export interface TgApiBotTexts {
+/** 单语言对话文案核心字段（v2.2.2 起全量可配置；v4.0.8 客服支持文案见 TgApiBotTexts） */
+export interface TgApiCoreTexts {
   /** 主键盘菜单消息（/start 与各操作后附键盘重新显示的消息正文） */
   start: string;
   /** 门禁提示（唯一门禁消息：force-reply 提问 / 键盘模式随「授权认证」内嵌按钮发送，不再叠加输入提示） */
@@ -101,6 +119,235 @@ export interface TgApiBotTexts {
   shareContactLabel: string;
   /** request_contact 流程的取消按钮文案 */
   cancelLabel: string;
+  /** v4.0.9 群组内 /start 的私聊引导（随「打开私聊」按钮发送） */
+  groupStartHint: string;
+  /** v4.0.9 「打开私聊」按钮文案（群组内 /start 引导） */
+  openChatButton: string;
+  /** v4.0.9 群组内点击「授权认证」按钮的私聊引导（随按钮发送） */
+  gateGroupHint: string;
+  /** v4.0.9 「私聊完成授权认证」按钮文案（群组内引导私聊授权） */
+  gatePrivateButton: string;
+  /** v4.0.9 已解锁用户再次点击「授权认证」按钮的回调提示 */
+  alreadyAuthorized: string;
+  /** v4.0.9 已创建过 API 后点击「创建API」的提示（引导到「设置平台」子菜单） */
+  platformHint: string;
+  /** v4.0.9 语言切换按钮指向未知语言时的提示 */
+  languageSwitchFailed: string;
+  /** v4.0.9 未知 TGAPI 功能提示，{{func}} = 功能名 */
+  unknownFunc: string;
+  /** v4.0.9 连续 3 次手机号格式错误的最终提示，{{text}} = 手机号格式错误文案 */
+  phoneFormatExhausted: string;
+  /** v4.0.9 支付预结单被拒时的提示（Telegram 客户端展示） */
+  paymentInvalid: string;
+  /** v4.0.9 平台选择键盘的返回按钮文案 */
+  backButton: string;
+  /** v4.0.9 APP 申请成功消息，{{phone}}/{{api_id}}/{{api_hash}}（HTML 转义后渲染） */
+  appResult: string;
+  /** v4.0.9 该号码已申请过 API 的消息，{{phone}}/{{api_id}}/{{api_hash}}（HTML 转义后渲染） */
+  appAlreadyApplied: string;
+  /** v4.0.9 APP 抓取/创建失败时写入 {{error}} 的原因摘要 */
+  appCreateFailed: string;
+  /** v4.0.9 平台选择键盘的 8 个按钮文案（platformSet 的 {{platform}} 取对应名称） */
+  platformLabelAndroid: string;
+  platformLabelIos: string;
+  platformLabelWp: string;
+  platformLabelBb: string;
+  platformLabelDesktop: string;
+  platformLabelWeb: string;
+  platformLabelUbp: string;
+  platformLabelOther: string;
+}
+
+/**
+ * v4.0.8：TGAPI 申请机器人对话文案 = 核心字段 + 客服支持 / 用户反馈（工单）全部消息文案
+ * （扁平键 supportXxx，字段清单与默认值在 services/support-texts.ts，管理端「消息配置」中英文双语可编辑）
+ */
+export type TgApiBotTexts = TgApiCoreTexts & SupportFlatTexts & Record<TgApiSystemTextKey, string>;
+
+/**
+ * v4.0.9：运行期系统提示（网络重试、门禁风控、取消等）全部纳入可配置文案 ——
+ * 以 sys 前缀的扁平键登记在 TgApiBotTexts（管理端「消息配置」统一组件编辑），
+ * 带参数的条目在注册表中以 {{var}} 模板保存，由 resolveTgApiSystemTexts 组装成带参函数。
+ */
+export interface TgApiSystemTexts {
+  networkRetry: string;
+  /** 网络故障后追加的说明（外部 API 核验网络错误不计入任何代价） */
+  unlockNetworkRetry: string;
+  /** 解锁状态落库回读失败（绝不发送成功提示，直接要求重试） */
+  unlockPersistFail: string;
+  switchedToStars: string;
+  methodMissing: string;
+  methodUnavailable: string;
+  methodConfigInvalid: string;
+  starsNotConfigured: string;
+  starsInvoiceHint: (amount: string) => string;
+  starsInvoicePending: string;
+  sessionLost: string;
+  requestLoginCodeFail: () => string;
+  /** 请求过多触发 my.telegram.org 24h 风控时的唯一文案 */
+  requestCodeRejected24h: string;
+  /** v4.0.6 网络/超时类基础设施故障的统一文案（busy 分类） */
+  serverBusy: string;
+  pipelineFail: () => string;
+  /** 语言切换按钮（v2.1.14 起 /language 指令已移除）点击后的切换确认文案 */
+  languageHelp: (current: string) => string;
+  titleInvalid: string;
+  descriptionInvalid: string;
+  /** v4.0.6 连续 3 次核验失败触发风控时的唯一文案（触发当下） */
+  gateBanTriggered: string;
+  /** v4.0.6 风控中再次尝试验证的提示（minutes = 剩余分钟，向上取整） */
+  gateBanActive: (minutes: number) => string;
+  /** v4.0.6 「取消」键盘按钮重置流程时的确认文案（随 remove_keyboard 发送，清残留键盘） */
+  cancelled: string;
+}
+
+/** 系统提示的扁平键名（TgApiBotTexts 字段） */
+export type TgApiSystemTextKey =
+  | "sysNetworkRetry"
+  | "sysUnlockNetworkRetry"
+  | "sysUnlockPersistFail"
+  | "sysSwitchedToStars"
+  | "sysMethodMissing"
+  | "sysMethodUnavailable"
+  | "sysMethodConfigInvalid"
+  | "sysStarsNotConfigured"
+  | "sysStarsInvoiceHint"
+  | "sysStarsInvoicePending"
+  | "sysSessionLost"
+  | "sysRequestLoginCodeFail"
+  | "sysRequestCodeRejected24h"
+  | "sysServerBusy"
+  | "sysPipelineFail"
+  | "sysLanguageHelp"
+  | "sysLanguageNameZh"
+  | "sysLanguageNameEn"
+  | "sysTitleInvalid"
+  | "sysDescriptionInvalid"
+  | "sysGateBanTriggered"
+  | "sysGateBanActive"
+  | "sysCancelled";
+
+/** 系统提示表单字段（追加到 TGAPI_TEXT_FIELD_KEYS） */
+export const TGAPI_SYSTEM_TEXT_FIELD_KEYS: { name: TgApiSystemTextKey; label: string }[] = [
+  { name: "sysNetworkRetry", label: "系统提示 · 网络波动重试" },
+  { name: "sysUnlockNetworkRetry", label: "系统提示 · 解锁核验网络错误" },
+  { name: "sysUnlockPersistFail", label: "系统提示 · 解锁状态保存失败" },
+  { name: "sysSwitchedToStars", label: "系统提示 · 已切换星星解锁" },
+  { name: "sysMethodMissing", label: "系统提示 · 未配置解锁验证方式" },
+  { name: "sysMethodUnavailable", label: "系统提示 · 解锁验证方式不可用" },
+  { name: "sysMethodConfigInvalid", label: "系统提示 · 解锁配置异常" },
+  { name: "sysStarsNotConfigured", label: "系统提示 · 未配置星星解锁金额" },
+  { name: "sysStarsInvoiceHint", label: "系统提示 · 星星支付引导（{{amount}}）" },
+  { name: "sysStarsInvoicePending", label: "系统提示 · 待完成星星支付" },
+  { name: "sysSessionLost", label: "系统提示 · 会话状态丢失" },
+  { name: "sysRequestLoginCodeFail", label: "系统提示 · 登录码请求失败" },
+  { name: "sysRequestCodeRejected24h", label: "系统提示 · 号码被 my.telegram.org 限制" },
+  { name: "sysServerBusy", label: "系统提示 · 服务器繁忙" },
+  { name: "sysPipelineFail", label: "系统提示 · 申请处理未完成" },
+  { name: "sysLanguageHelp", label: "系统提示 · 语言切换确认（{{language}}）" },
+  { name: "sysLanguageNameZh", label: "系统提示 · 中文语言名称" },
+  { name: "sysLanguageNameEn", label: "系统提示 · 英文语言名称" },
+  { name: "sysTitleInvalid", label: "系统提示 · APP 名称不合法" },
+  { name: "sysDescriptionInvalid", label: "系统提示 · APP 描述不合法" },
+  { name: "sysGateBanTriggered", label: "系统提示 · 连续失败触发限制" },
+  { name: "sysGateBanActive", label: "系统提示 · 限制中（{{minutes}}）" },
+  { name: "sysCancelled", label: "系统提示 · 已取消当前操作" },
+];
+
+/** 系统提示中文默认值（与 v4.0.8 的 TGAPI_SYSTEM_TEXTS.zh 逐字一致；带参数项为 {{var}} 模板） */
+const TGAPI_SYSTEM_TEXTS_ZH: Record<TgApiSystemTextKey, string> = {
+  sysNetworkRetry: "🌐 网络波动，正在重试...",
+  sysUnlockNetworkRetry: "本次未消耗任何额度，请重新发送解锁验证码。",
+  sysUnlockPersistFail: "解锁状态保存失败，请稍后重试。",
+  sysSwitchedToStars: "当前解锁方式已切换为星星支付，请发送 /start 获取支付发票。",
+  sysMethodMissing: "机器人尚未配置解锁验证方式，请联系管理员。",
+  sysMethodUnavailable: "解锁验证方式不可用，请联系管理员。",
+  sysMethodConfigInvalid: "解锁配置异常，请联系管理员。",
+  sysStarsNotConfigured: "机器人尚未配置星星解锁金额，请联系管理员。",
+  sysStarsInvoiceHint: "💡 请在上方发票中点击「支付 {{amount}} ⭐」完成解锁；支付成功后将自动开始 TGAPI 申请流程。",
+  sysStarsInvoicePending: "请先完成星星解锁：点击支付发票中的「支付」按钮；发送 /start 可重新获取发票。",
+  sysSessionLost: "会话状态已丢失，请重新发送手机号（或发送 /start 重新开始）。",
+  sysRequestLoginCodeFail: "⚠️ 登录码请求未能完成，请检查手机号后稍后重试，或发送 /start 重新开始。",
+  sysRequestCodeRejected24h:
+    "⌛ 由于请求过多，my.telegram.org 已暂时限制该号码。限制针对号码本身，重复尝试无效，请大约一天后再试。",
+  sysServerBusy: "⚠️ 服务器繁忙，请稍后重试。",
+  sysPipelineFail: "⚠️ 申请处理未能完成，请稍后重试，或发送 /start 重新开始。",
+  sysLanguageHelp: "✅ 语言已切换 / Language switched：{{language}}",
+  sysLanguageNameZh: "中文",
+  sysLanguageNameEn: "English",
+  sysTitleInvalid: "APP 名称不合法：请输入 1-32 个字符。",
+  sysDescriptionInvalid: "APP 描述不合法：请输入 1-200 个字符。",
+  sysGateBanTriggered: "⚠️ 连续 3 次验证失败，请 30 分钟后再试。",
+  sysGateBanActive: "⚠️ 验证失败次数过多，请约 {{minutes}} 分钟后再试。",
+  sysCancelled: "❌ 已取消当前操作。",
+};
+
+/** 系统提示英文默认值（与 v4.0.8 的 TGAPI_SYSTEM_TEXTS.en 逐字一致；带参数项为 {{var}} 模板） */
+const TGAPI_SYSTEM_TEXTS_EN: Record<TgApiSystemTextKey, string> = {
+  sysNetworkRetry: "🌐 Network fluctuation, retrying...",
+  sysUnlockNetworkRetry: "Nothing was consumed this time. Please send your unlock code again.",
+  sysUnlockPersistFail: "Failed to save the unlock state. Please try again later.",
+  sysSwitchedToStars:
+    "Unlocking has been switched to Telegram Stars. Please send /start to get the payment invoice.",
+  sysMethodMissing: "The unlock verification method has not been configured yet. Please contact the admin.",
+  sysMethodUnavailable:
+    "The unlock verification method is currently unavailable. Please contact the admin.",
+  sysMethodConfigInvalid: "The unlock configuration is broken. Please contact the admin.",
+  sysStarsNotConfigured: "The Stars unlock amount has not been configured yet. Please contact the admin.",
+  sysStarsInvoiceHint:
+    "💡 Please tap \"Pay {{amount}} ⭐\" on the invoice above to unlock; the TGAPI application flow will start automatically afterwards.",
+  sysStarsInvoicePending:
+    "Please finish the Stars unlock first: tap \"Pay\" on the payment invoice above; send /start to get a new invoice.",
+  sysSessionLost:
+    "The conversation state was lost. Please send your phone number again (or send /start to restart).",
+  sysRequestLoginCodeFail:
+    "⚠️ The login code request could not be completed. Check your phone number and try again later, or send /start to restart.",
+  sysRequestCodeRejected24h:
+    "⌛ Too many requests: my.telegram.org has temporarily limited this phone number. The limit applies to the number itself — retrying will not help. Please try again in about a day.",
+  sysServerBusy: "⚠️ The server is busy. Please try again later.",
+  sysPipelineFail:
+    "⚠️ The application could not be completed. Please try again later, or send /start to restart.",
+  sysLanguageHelp: "✅ 语言已切换 / Language switched：{{language}}",
+  sysLanguageNameZh: "中文",
+  sysLanguageNameEn: "English",
+  sysTitleInvalid: "Invalid App title: please send 1-32 characters.",
+  sysDescriptionInvalid: "Invalid App description: please send 1-200 characters.",
+  sysGateBanTriggered: "⚠️ Verification failed 3 times in a row. Please try again in 30 minutes.",
+  sysGateBanActive: "⚠️ Too many failed attempts. Please try again in about {{minutes}} minutes.",
+  sysCancelled: "❌ Operation cancelled.",
+};
+
+/**
+ * 按语言组装运行期系统提示（配置覆盖 > 内置默认；带参数条目渲染 {{var}} 模板）。
+ * 文案为空串时函数/字符串照实返回空串，由调用点按「不发送」处理。
+ */
+export function resolveTgApiSystemTexts(cfg: TgApiBotConfig, locale: string): TgApiSystemTexts {
+  const texts = resolveTgApiTexts(cfg, locale);
+  const languageName = (current: string) =>
+    current === "zh" ? texts.sysLanguageNameZh : texts.sysLanguageNameEn;
+  return {
+    networkRetry: texts.sysNetworkRetry,
+    unlockNetworkRetry: texts.sysUnlockNetworkRetry,
+    unlockPersistFail: texts.sysUnlockPersistFail,
+    switchedToStars: texts.sysSwitchedToStars,
+    methodMissing: texts.sysMethodMissing,
+    methodUnavailable: texts.sysMethodUnavailable,
+    methodConfigInvalid: texts.sysMethodConfigInvalid,
+    starsNotConfigured: texts.sysStarsNotConfigured,
+    starsInvoiceHint: (amount) => renderMenuTemplate(texts.sysStarsInvoiceHint, { amount }),
+    starsInvoicePending: texts.sysStarsInvoicePending,
+    sessionLost: texts.sysSessionLost,
+    requestLoginCodeFail: () => texts.sysRequestLoginCodeFail,
+    requestCodeRejected24h: texts.sysRequestCodeRejected24h,
+    serverBusy: texts.sysServerBusy,
+    pipelineFail: () => texts.sysPipelineFail,
+    languageHelp: (current) => renderMenuTemplate(texts.sysLanguageHelp, { language: languageName(current) }),
+    titleInvalid: texts.sysTitleInvalid,
+    descriptionInvalid: texts.sysDescriptionInvalid,
+    gateBanTriggered: texts.sysGateBanTriggered,
+    gateBanActive: (minutes) => renderMenuTemplate(texts.sysGateBanActive, { minutes }),
+    cancelled: texts.sysCancelled,
+  };
 }
 
 /** 内置中文文案（v2.2.2 起全量默认值：/skip 指令已移除，APP 参数用预配置或默认值） */
@@ -151,6 +398,36 @@ export const TGAPI_TEXTS_ZH: TgApiBotTexts = {
     "⚠️ 登录未能完成，请检查验证码后重新点击「🗝 创建 API」，或发送 /start 返回主键盘。",
   shareContactLabel: "📱 共享我的手机号",
   cancelLabel: "❌ 取消",
+  // v4.0.9 原先硬编码的运行期文案（中文默认值，与 v4.0.8 内联文案逐字一致）
+  groupStartHint: "🗝 请在私聊中完成：点击下方按钮打开与我的私聊，发送 /start 开始。",
+  openChatButton: "🗝 打开私聊",
+  gateGroupHint:
+    "🔐 授权认证需要在私聊中完成：点击下方按钮打开与我的私聊，发送 /start 开始。",
+  gatePrivateButton: "🔐 私聊我完成授权认证",
+  alreadyAuthorized: "已完成授权认证",
+  platformHint:
+    "📱 请展开「设置平台」子菜单选择平台（每行 2 个共 8 个平台按钮）；选中平台用于创建 APP 时提交。",
+  languageSwitchFailed: "⚠️ 暂时无法切换语言，请稍后重试。",
+  unknownFunc: "⚠️ 未知的 TGAPI 功能：{{func}}",
+  phoneFormatExhausted: "{{text}}\n\n已连续 3 次手机号格式错误，请发送 /start 重新开始。",
+  paymentInvalid: "无效的支付请求",
+  backButton: "← 返回主键盘",
+  appResult: "🎉 API 创建成功！\n📞 号码：{{phone}}\n🆔 api_id：{{api_id}}\n🔑 api_hash：{{api_hash}}",
+  appAlreadyApplied:
+    "⚠️ 该号码已申请过API\n📞 号码：{{phone}}\n🆔 api_id：{{api_id}}\n🔑 api_hash：{{api_hash}}",
+  appCreateFailed: "my.telegram.org APP 抓取/创建失败",
+  platformLabelAndroid: "Android",
+  platformLabelIos: "iOS",
+  platformLabelWp: "Windows Phone",
+  platformLabelBb: "BlackBerry",
+  platformLabelDesktop: "桌面端",
+  platformLabelWeb: "Web",
+  platformLabelUbp: "Ubiquitous",
+  platformLabelOther: "其他",
+  // v4.0.8 客服支持 / 用户反馈（工单）文案默认值（中文）
+  ...flattenSupportTexts(SUPPORT_TEXT_DEFAULTS),
+  // v4.0.9 运行期系统提示（中文默认值）
+  ...TGAPI_SYSTEM_TEXTS_ZH,
 };
 
 /** 内置英文文案（与中文同结构全量默认值） */
@@ -214,119 +491,38 @@ export const TGAPI_TEXTS_EN: TgApiBotTexts = {
     "⚠️ Login could not be completed. Check the code and tap 🗝 Create API to retry, or send /start for the main menu.",
   shareContactLabel: "📱 Share my phone number",
   cancelLabel: "❌ Cancel",
+  // v4.0.9 原先硬编码的运行期文案（英文默认值）
+  groupStartHint: "🗝 Please continue in a private chat: tap the button below, then send /start.",
+  openChatButton: "🗝 Open private chat",
+  gateGroupHint:
+    "🔐 Authorization must be completed in a private chat: tap the button below to open a chat with me, then send /start.",
+  gatePrivateButton: "🔐 Authorize in private chat",
+  alreadyAuthorized: "Already authorized",
+  platformHint:
+    "📱 Please open the 📱 Set Platform submenu to pick a platform (8 options, 2 per row).",
+  languageSwitchFailed: "⚠️ Language could not be switched right now. Please try again later.",
+  unknownFunc: "⚠️ Unknown TGAPI function: {{func}}",
+  phoneFormatExhausted:
+    "{{text}}\n\nThe phone number format was wrong 3 times in a row. Please send /start to restart.",
+  paymentInvalid: "Invalid payment request",
+  backButton: "← Back",
+  appResult: "🎉 API created successfully!\n📞 Number: {{phone}}\n🆔 api_id: {{api_id}}\n🔑 api_hash: {{api_hash}}",
+  appAlreadyApplied:
+    "⚠️ This phone number has already applied for an API\n📞 Number: {{phone}}\n🆔 api_id: {{api_id}}\n🔑 api_hash: {{api_hash}}",
+  appCreateFailed: "my.telegram.org APP fetch/creation failed",
+  platformLabelAndroid: "Android",
+  platformLabelIos: "iOS",
+  platformLabelWp: "Windows Phone",
+  platformLabelBb: "BlackBerry",
+  platformLabelDesktop: "Desktop",
+  platformLabelWeb: "Web",
+  platformLabelUbp: "Ubiquitous",
+  platformLabelOther: "Other",
+  // v4.0.8 客服支持 / 用户反馈（工单）文案默认值（英文）
+  ...flattenSupportTexts(SUPPORT_TEXT_DEFAULTS_EN),
+  // v4.0.9 运行期系统提示（英文默认值）
+  ...TGAPI_SYSTEM_TEXTS_EN,
 };
-
-/**
- * 运行期系统提示（不开放管理端覆盖；中文/英文两套）。
- * 与 TgApiBotTexts 的区别：这些是机器人异常/系统态提示，配置面只覆盖常规对话文案。
- */
-export interface TgApiSystemTexts {
-  networkRetry: string;
-  /** 网络故障后追加的说明（外部 API 核验网络错误不计入任何代价） */
-  unlockNetworkRetry: string;
-  /** 解锁状态落库回读失败（绝不发送成功提示，直接要求重试） */
-  unlockPersistFail: string;
-  switchedToStars: string;
-  methodMissing: string;
-  methodUnavailable: string;
-  methodConfigInvalid: string;
-  starsNotConfigured: string;
-  starsInvoiceHint: (amount: string) => string;
-  starsInvoicePending: string;
-  sessionLost: string;
-  requestLoginCodeFail: () => string;
-  /** 请求过多触发 my.telegram.org 24h 风控时的唯一文案 */
-  requestCodeRejected24h: string;
-  /** v4.0.6 网络/超时类基础设施故障的统一文案（busy 分类） */
-  serverBusy: string;
-  pipelineFail: () => string;
-  /** 语言切换按钮（v2.1.14 起 /language 指令已移除）点击后的切换确认文案 */
-  languageHelp: (current: string) => string;
-  titleInvalid: string;
-  descriptionInvalid: string;
-  /** v4.0.6 连续 3 次核验失败触发风控时的唯一文案（触发当下） */
-  gateBanTriggered: string;
-  /** v4.0.6 风控中再次尝试验证的提示（minutes = 剩余分钟，向上取整） */
-  gateBanActive: (minutes: number) => string;
-  /** v4.0.6 「取消」键盘按钮重置流程时的确认文案（随 remove_keyboard 发送，清残留键盘） */
-  cancelled: string;
-}
-
-export const TGAPI_SYSTEM_TEXTS: Record<TgApiLang, TgApiSystemTexts> = {
-  zh: {
-    networkRetry: "🌐 网络波动，正在重试...",
-    unlockNetworkRetry: "本次未消耗任何额度，请重新发送解锁验证码。",
-    unlockPersistFail: "解锁状态保存失败，请稍后重试。",
-    switchedToStars: "当前解锁方式已切换为星星支付，请发送 /start 获取支付发票。",
-    methodMissing: "机器人尚未配置解锁验证方式，请联系管理员。",
-    methodUnavailable: "解锁验证方式不可用，请联系管理员。",
-    methodConfigInvalid: "解锁配置异常，请联系管理员。",
-    starsNotConfigured: "机器人尚未配置星星解锁金额，请联系管理员。",
-    starsInvoiceHint: (amount) =>
-      `💡 请在上方发票中点击「支付 ${amount} ⭐」完成解锁；支付成功后将自动开始 TGAPI 申请流程。`,
-    starsInvoicePending:
-      "请先完成星星解锁：点击支付发票中的「支付」按钮；发送 /start 可重新获取发票。",
-    sessionLost: "会话状态已丢失，请重新发送手机号（或发送 /start 重新开始）。",
-    requestLoginCodeFail: () =>
-      "⚠️ 登录码请求未能完成，请检查手机号后稍后重试，或发送 /start 重新开始。",
-    requestCodeRejected24h: "⌛ 由于请求过多，my.telegram.org 已暂时限制该号码。限制针对号码本身，重复尝试无效，请大约一天后再试。",
-    serverBusy: "⚠️ 服务器繁忙，请稍后重试。",
-    pipelineFail: () => "⚠️ 申请处理未能完成，请稍后重试，或发送 /start 重新开始。",
-    languageHelp: (current) =>
-      `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
-    titleInvalid: "APP 名称不合法：请输入 1-32 个字符。",
-    descriptionInvalid: "APP 描述不合法：请输入 1-200 个字符。",
-    gateBanTriggered: "⚠️ 连续 3 次验证失败，请 30 分钟后再试。",
-    gateBanActive: (minutes) => `⚠️ 验证失败次数过多，请约 ${minutes} 分钟后再试。`,
-    cancelled: "❌ 已取消当前操作。",
-  },
-  en: {
-    networkRetry: "🌐 Network fluctuation, retrying...",
-    unlockNetworkRetry:
-      "Nothing was consumed this time. Please send your unlock code again.",
-    unlockPersistFail: "Failed to save the unlock state. Please try again later.",
-    switchedToStars:
-      "Unlocking has been switched to Telegram Stars. Please send /start to get the payment invoice.",
-    methodMissing:
-      "The unlock verification method has not been configured yet. Please contact the admin.",
-    methodUnavailable:
-      "The unlock verification method is currently unavailable. Please contact the admin.",
-    methodConfigInvalid: "The unlock configuration is broken. Please contact the admin.",
-    starsNotConfigured:
-      "The Stars unlock amount has not been configured yet. Please contact the admin.",
-    starsInvoiceHint: (amount) =>
-      `💡 Please tap "Pay ${amount} ⭐" on the invoice above to unlock; the TGAPI application flow will start automatically afterwards.`,
-    starsInvoicePending:
-      "Please finish the Stars unlock first: tap \"Pay\" on the payment invoice above; send /start to get a new invoice.",
-    sessionLost:
-      "The conversation state was lost. Please send your phone number again (or send /start to restart).",
-    requestLoginCodeFail: () =>
-      "⚠️ The login code request could not be completed. Check your phone number and try again later, or send /start to restart.",
-    requestCodeRejected24h:
-      "⌛ Too many requests: my.telegram.org has temporarily limited this phone number. The limit applies to the number itself — retrying will not help. Please try again in about a day.",
-    serverBusy: "⚠️ The server is busy. Please try again later.",
-    pipelineFail: () =>
-      "⚠️ The application could not be completed. Please try again later, or send /start to restart.",
-    languageHelp: (current) =>
-      `✅ 语言已切换 / Language switched：${current === "zh" ? "中文" : "English"}`,
-    titleInvalid:
-      "Invalid App title: please send 1-32 characters.",
-    descriptionInvalid:
-      "Invalid App description: please send 1-200 characters.",
-    gateBanTriggered:
-      "⚠️ Verification failed 3 times in a row. Please try again in 30 minutes.",
-    gateBanActive: (minutes) =>
-      `⚠️ Too many failed attempts. Please try again in about ${minutes} minutes.`,
-    cancelled: "❌ Operation cancelled.",
-  },
-};
-
-/** 按用户 language_code 自动识别对话语言：zh* → 中文，其余（含未知）→ 英文 */
-export function detectTgApiLang(languageCode: string | undefined | null): TgApiLang {
-  return typeof languageCode === "string" && languageCode.toLowerCase().startsWith("zh")
-    ? "zh"
-    : "en";
-}
 
 export interface TgApiBotConfig {
   enabled: boolean;
@@ -350,8 +546,11 @@ export interface TgApiBotConfig {
   appDescription: string;
   /** 原 Config.FOOTER_TEXT */
   footerText: string;
-  /** 按语言文案覆盖（v2.1.7：texts.zh / texts.en；旧版扁平字符串键自动按 zh 迁移） */
-  texts?: { zh?: Partial<TgApiBotTexts>; en?: Partial<TgApiBotTexts> };
+  /**
+   * 按语言文案覆盖（v2.1.7：texts.zh / texts.en；旧版扁平字符串键自动按 zh 迁移）。
+   * v4.0.9：允许追加任意语言 key（de 等），缺失翻译按英文处理；显式空串 = 该条不发送。
+   */
+  texts?: { zh?: Partial<TgApiBotTexts>; en?: Partial<TgApiBotTexts>; [locale: string]: Partial<TgApiBotTexts> | undefined };
   /**
    * v2.2.0 自定义键盘（ReplyKeyboard 对话流程）配置 —— 可附加属性，与生效模式解耦：
    * 配置保留不清除，是否生效由 interfaceMode 决定（v2.2.6）。
@@ -442,6 +641,33 @@ export const TGAPI_TEXT_FIELD_KEYS = [
   { name: "loginRejected", label: "登录未完成提示" },
   { name: "shareContactLabel", label: "授权共享手机号按钮文案" },
   { name: "cancelLabel", label: "取消按钮文案" },
+  // v4.0.9 原先硬编码的运行期文案（纳入可配置）
+  { name: "groupStartHint", label: "群组内 /start 私聊引导" },
+  { name: "openChatButton", label: "「打开私聊」按钮文案" },
+  { name: "gateGroupHint", label: "群组内授权认证私聊引导" },
+  { name: "gatePrivateButton", label: "「私聊完成授权认证」按钮文案" },
+  { name: "alreadyAuthorized", label: "已授权用户再次点击授权的提示" },
+  { name: "platformHint", label: "已创建后点击创建API的提示" },
+  { name: "languageSwitchFailed", label: "语言切换失败提示" },
+  { name: "unknownFunc", label: "未知功能提示（{{func}}）" },
+  { name: "phoneFormatExhausted", label: "手机号格式连续错误提示（{{text}}）" },
+  { name: "paymentInvalid", label: "支付请求无效提示" },
+  { name: "backButton", label: "平台键盘返回按钮文案" },
+  { name: "appResult", label: "申请成功消息（{{phone}}/{{api_id}}/{{api_hash}}）" },
+  { name: "appAlreadyApplied", label: "已申请过 API 消息（{{phone}}/{{api_id}}/{{api_hash}}）" },
+  { name: "appCreateFailed", label: "APP 抓取/创建失败原因" },
+  { name: "platformLabelAndroid", label: "平台按钮 · Android" },
+  { name: "platformLabelIos", label: "平台按钮 · iOS" },
+  { name: "platformLabelWp", label: "平台按钮 · Windows Phone" },
+  { name: "platformLabelBb", label: "平台按钮 · BlackBerry" },
+  { name: "platformLabelDesktop", label: "平台按钮 · 桌面端" },
+  { name: "platformLabelWeb", label: "平台按钮 · Web" },
+  { name: "platformLabelUbp", label: "平台按钮 · Ubiquitous" },
+  { name: "platformLabelOther", label: "平台按钮 · 其他" },
+  // v4.0.8 客服支持 / 用户反馈（工单）全部消息文案（中英文各一框）
+  ...SUPPORT_TEXT_FIELD_KEYS,
+  // v4.0.9 运行期系统提示（原先硬编码，现纳入可配置）
+  ...TGAPI_SYSTEM_TEXT_FIELD_KEYS,
 ] as const;
 
 const TEXT_KEY_SET = new Set<string>(TGAPI_TEXT_FIELD_KEYS.map((item) => item.name));
@@ -482,14 +708,23 @@ export function normalizeTgApiSection(tgapi: unknown): TgApiBotConfig {
       zhSource[key] = value;
     }
   }
+  // v4.0.9：显式空串保留（= 该条文案不发送），与机器人管理文案配置中心同语义
   const pickTexts = (source: Record<string, unknown>): Partial<TgApiBotTexts> | undefined => {
     const picked: Partial<TgApiBotTexts> = {};
     for (const item of TGAPI_TEXT_FIELD_KEYS) {
-      const value = stringValue(source[item.name]);
-      if (value) picked[item.name] = value;
+      const value = source[item.name];
+      if (typeof value === "string") picked[item.name] = value;
     }
     return Object.keys(picked).length > 0 ? picked : undefined;
   };
+  // v4.0.9：中文/英文之外的用户追加语言（语言 key 合法才保留）
+  const extraLocales: Record<string, Partial<TgApiBotTexts>> = {};
+  for (const [locale, node] of Object.entries(rawTexts)) {
+    if (locale === "zh" || locale === "en" || !LOCALE_KEY_PATTERN.test(locale)) continue;
+    if (typeof node !== "object" || node === null) continue;
+    const picked = pickTexts(node as Record<string, unknown>);
+    if (picked) extraLocales[locale] = picked;
+  }
 
   return {
     enabled: cfg.enabled === true,
@@ -510,6 +745,7 @@ export function normalizeTgApiSection(tgapi: unknown): TgApiBotConfig {
     texts: {
       zh: pickTexts(zhSource),
       en: pickTexts(enSource),
+      ...extraLocales,
     },
     // v2.2.0 自定义键盘（可附加属性：配置保留与否由表单语义决定，不再承载生效开关）
     customKeyboard: parseCustomKeyboardConfig(cfg.customKeyboard) ?? undefined,
@@ -541,15 +777,71 @@ export function parseTgApiBotConfig(raw: string): TgApiBotConfig {
  * 组装某语言的对话文案：配置覆盖值（该语言）> 内置该语言默认文案
  *（v2.2.2 起全量字段，预填默认值；{{var}} 槽位在发送时按真实上下文渲染）。
  */
-export function resolveTgApiTexts(cfg: TgApiBotConfig, lang: TgApiLang): TgApiBotTexts {
-  const overrides = lang === "zh" ? cfg.texts?.zh : cfg.texts?.en;
-  const builtin = lang === "zh" ? TGAPI_TEXTS_ZH : TGAPI_TEXTS_EN;
+export function resolveTgApiTexts(cfg: TgApiBotConfig, locale: string): TgApiBotTexts {
+  const overrides = cfg.texts?.[locale];
+  // 英文及未配置的语言（非中文一律英文）：未配置取内置英文默认值；
+  // 用户已配置的追加语言：未填写的条目依次取中文配置、中文默认值
+  const useChineseFallback = locale !== "zh" && locale !== "en" && cfg.texts?.[locale] !== undefined;
+  const fallbackOverrides = useChineseFallback ? cfg.texts?.zh : undefined;
+  const builtin = locale === "zh" || useChineseFallback ? TGAPI_TEXTS_ZH : TGAPI_TEXTS_EN;
   const resolved = {} as TgApiBotTexts;
   for (const field of TGAPI_TEXT_FIELD_KEYS) {
     const key = field.name as keyof TgApiBotTexts;
-    resolved[key] = overrides?.[key]?.trim() || builtin[key];
+    const own = overrides?.[key];
+    const fallback = fallbackOverrides?.[key];
+    // v4.0.9：显式空串 = 不发送；未配置 = 回落值或内置默认值
+    resolved[key] = typeof own === "string" ? own : typeof fallback === "string" ? fallback : builtin[key];
   }
   return resolved;
+}
+
+/** 当前语言下的平台按钮文案表（值 → 名称；名称为空的平台按钮不显示） */
+export function tgApiPlatformLabels(texts: TgApiBotTexts): Record<string, string> {
+  const labels: Record<string, string> = {};
+  const pairs: [string, string][] = [
+    ["android", texts.platformLabelAndroid],
+    ["ios", texts.platformLabelIos],
+    ["wp", texts.platformLabelWp],
+    ["bb", texts.platformLabelBb],
+    ["desktop", texts.platformLabelDesktop],
+    ["web", texts.platformLabelWeb],
+    ["ubp", texts.platformLabelUbp],
+    ["other", texts.platformLabelOther],
+  ];
+  for (const [value, label] of pairs) {
+    if (label.trim()) labels[value] = label;
+  }
+  return labels;
+}
+
+/** TGAPI 机器人已配置文案的语言（中文/英文内置 + 管理端追加语言） */
+export function supportedTgApiLocales(cfg: TgApiBotConfig): string[] {
+  return [
+    ...new Set([
+      BOT_DEFAULT_LOCALE,
+      BOT_SECONDARY_LOCALE,
+      ...Object.keys(cfg.texts ?? {}).filter((locale) => LOCALE_KEY_PATTERN.test(locale)),
+    ]),
+  ];
+}
+
+/**
+ * TGAPI 对话语言协商：与机器人 i18n 中间件同一协商器（会话已选语言 → from.language_code，
+ * 仅命中已配置语言 → 非中文默认英文），wait() 返回的上下文不含 session，
+ * 会话偏好由调用方经真实会话读取后传入。
+ */
+export function negotiateTgApiLang(
+  cfg: TgApiBotConfig,
+  remembered: string | undefined,
+  languageCode: string | undefined | null,
+): TgApiLang {
+  return negotiateBotLocale({
+    remembered,
+    languageCode,
+    supported: supportedTgApiLocales(cfg),
+    // TGAPI 申请机器人沿用既有规则：非中文用户一律英文（仅已配置的追加语言例外）
+    nonZhDefault: BOT_SECONDARY_LOCALE,
+  });
 }
 
 /** 渲染 {default} 占位符（APP 名称/描述提示共用） */

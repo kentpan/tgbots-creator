@@ -3,17 +3,20 @@
 import { useCallback, useRef, useState } from "react";
 import type { RefObject } from "react";
 import type { TgSimulatorHandle } from "@/components/admin/tg-simulator";
+import { SIM_SUPPORT_BUTTONS } from "@/components/admin/tg-simulator";
 import {
   isValidTgApiPlatformValue,
   renderMenuTemplate,
   TGAPI_PLATFORM_LABELS,
   type MenuButton,
 } from "@/services/menu-config";
+import { SUPPORT_TEXT_DEFAULTS, SUPPORT_TEXT_DEFAULTS_EN } from "@/services/support-texts";
 import {
-  TGAPI_SYSTEM_TEXTS,
+  resolveTgApiSystemTexts,
   TGAPI_TEXTS_EN,
   TGAPI_TEXTS_ZH,
   type TgApiBotConfig,
+  type TgApiLang,
 } from "@/services/tgapi-config";
 import { resolveTgApiLanguageValue } from "@/services/tgapi-language";
 
@@ -57,7 +60,7 @@ export function useDesignerSimChat({
   simRef: RefObject<TgSimulatorHandle | null>;
   cfg: TgApiBotConfig;
 }) {
-  const [simLang, setSimLang] = useState<"zh" | "en">("zh");
+  const [simLang, setSimLang] = useState<TgApiLang>("zh");
   const [simView, setSimView] = useState<"group" | "private">("group");
   const [joinPhase, setJoinPhase] = useState<"idle" | "awaiting_code" | "joined">("idle");
   const [resetKey, setResetKey] = useState(0);
@@ -210,7 +213,7 @@ export function useDesignerSimChat({
         setSimLang(target);
         simRef.current?.appendMessage("dm", {
           from: "bot",
-          text: TGAPI_SYSTEM_TEXTS[target].languageHelp(target),
+          text: resolveTgApiSystemTexts(cfg, target).languageHelp(target),
         });
         return;
       }
@@ -255,17 +258,19 @@ export function useDesignerSimChat({
         return;
       }
       if (func === "support") {
+        // v4.0.8 客服支持 / 用户反馈：真实端发送客服支持消息 + 「提交工单」「我的工单」内嵌按钮
+        // （消息配置 supportWelcome 可覆盖正文；工单提交/列表在真实端完成）
+        const welcome =
+          renderMenuTemplate(response, {
+            user_id: "777000",
+            username: "preview_user",
+            first_name: "预览",
+          }) ||
+          (simLang === "zh" ? SUPPORT_TEXT_DEFAULTS.welcome : SUPPORT_TEXT_DEFAULTS_EN.welcome);
         simRef.current?.appendMessage("dm", {
           from: "bot",
-          text:
-            renderMenuTemplate(response, {
-              user_id: "777000",
-              username: "preview_user",
-              first_name: "预览",
-            }) ||
-            (simLang === "zh"
-              ? "🎫 如需人工支持，请联系管理员。"
-              : "🎫 For human support, please contact the admin."),
+          text: `${button.text}\n\n${welcome}`,
+          inlineButtons: SIM_SUPPORT_BUTTONS,
         });
         return;
       }

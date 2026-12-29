@@ -14,8 +14,13 @@
 
 import { Keyboard, type Keyboard as KeyboardMarkup } from "grammy";
 import {
+  countMenuStats,
   isHttpUrl,
+  localizedButtonText,
+  parseMenuNode,
+  parseTextI18n,
   TGAPI_PLATFORM_LABELS,
+  type ButtonTextI18n,
   type MenuButtonAction,
   type MenuMessageContent,
 } from "@/services/menu-config";
@@ -26,6 +31,8 @@ export type CustomKeyboardButtonStyle = "default" | "primary" | "danger" | "succ
 export interface CustomKeyboardButton {
   id: string;
   text: string;
+  /** v4.0.9 i18n：英文及其他语言的按钮文案（渲染与点击匹配按用户语言取值） */
+  textI18n?: ButtonTextI18n;
   /** 按钮类型：text=发送按钮文本；request_contact=请求共享手机号；request_location=请求位置；web_app=打开WebApp */
   kind: CustomKeyboardButtonKind;
   /** 按钮样式（KeyboardButton.style，Telegram 客户端渲染主色/危险色/成功色） */
@@ -100,9 +107,11 @@ function parseButton(
   const style = STYLES.includes(source.style as CustomKeyboardButtonStyle)
     ? (source.style as CustomKeyboardButtonStyle)
     : "default";
+  const textI18n = parseTextI18n(source.textI18n);
   const button: CustomKeyboardButton = {
     id: typeof source.id === "string" && source.id.trim() ? source.id.trim().slice(0, 24) : "",
     text: text.slice(0, CUSTOM_KEYBOARD_TEXT_MAX_LENGTH),
+    ...(textI18n ? { textI18n } : {}),
     kind,
     style,
   };
@@ -126,6 +135,7 @@ function parseButton(
       "switch_inline_current",
       "submenu",
       "back",
+      "support",
     ];
     if (actionType && ALLOWED.includes(actionType)) {
       button.action = { type: actionType } as MenuButtonAction;
@@ -156,6 +166,11 @@ function parseButton(
       }
       if (typeof action.content === "object" && action.content !== null) {
         button.action.content = action.content as MenuMessageContent;
+      }
+      // v4.0.8 「发送一条消息」附加的消息内嵌按钮：与消息内嵌按钮 TAB 同一节点解析
+      if (actionType === "reply") {
+        const attached = parseMenuNode(action.inlineButtons, depth + 1);
+        if (attached && countMenuStats(attached).buttons > 0) button.action.inlineButtons = attached;
       }
       for (const slot of ["tgapi_response", "tgapi_success", "tgapi_fail"] as const) {
         const value = action[slot];
@@ -245,14 +260,16 @@ export function countCustomKeyboardStats(config: CustomKeyboardConfig): { button
  * 样式经 .style()（primary/danger/success）附加到最后一个按钮；
  * request_contact / request_location / web_app 使用 Keyboard 对应方法。
  */
-export function renderCustomKeyboardMarkup(config: CustomKeyboardConfig): KeyboardMarkup {
+export function renderCustomKeyboardMarkup(config: CustomKeyboardConfig, locale = "zh"): KeyboardMarkup {
   const keyboard = new Keyboard();
+  // v4.0.9 i18n：键盘按钮文案按目标语言渲染（中文 = text，其他语言见 textI18n）
+  const label = (button: CustomKeyboardButton) => localizedButtonText(locale, button);
   config.root.rows.forEach((row, rowIndex) => {
     for (const button of row.buttons) {
-      if (button.kind === "request_contact") keyboard.requestContact(button.text);
-      else if (button.kind === "request_location") keyboard.requestLocation(button.text);
-      else if (button.kind === "web_app" && button.url) keyboard.webApp(button.text, button.url);
-      else keyboard.text(button.text);
+      if (button.kind === "request_contact") keyboard.requestContact(label(button));
+      else if (button.kind === "request_location") keyboard.requestLocation(label(button));
+      else if (button.kind === "web_app" && button.url) keyboard.webApp(label(button), button.url);
+      else keyboard.text(label(button));
       if (button.style !== "default") keyboard.style(button.style);
     }
     if (rowIndex < config.root.rows.length - 1) keyboard.row();
@@ -445,7 +462,13 @@ export function findKeyboardButtonByText(
   ): { button: CustomKeyboardButton; parentRows: CustomKeyboardRow[] } | null => {
     for (const row of rows) {
       for (const button of row.buttons) {
-        if (button.text.trim() === text) return { button, parentRows: rows };
+        // v4.0.9：键盘按钮以任意语言的文案点击都能命中同一按钮
+        if (
+          button.text.trim() === text ||
+          Object.values(button.textI18n ?? {}).some((label) => label.trim() === text)
+        ) {
+          return { button, parentRows: rows };
+        }
       }
     }
     for (const row of rows) {
@@ -473,7 +496,13 @@ export function findKeyboardParentRowsByText(
   const visit = (rows: CustomKeyboardRow[], parentRows: CustomKeyboardRow[] | null): CustomKeyboardRow[] | null => {
     for (const row of rows) {
       for (const button of row.buttons) {
-        if (button.text.trim() === text) return parentRows ?? rows;
+        // v4.0.9：与 findKeyboardButtonByText 同口径，任意语言的按钮文案都能定位
+        if (
+          button.text.trim() === text ||
+          Object.values(button.textI18n ?? {}).some((label) => label.trim() === text)
+        ) {
+          return parentRows ?? rows;
+        }
       }
     }
     for (const row of rows) {

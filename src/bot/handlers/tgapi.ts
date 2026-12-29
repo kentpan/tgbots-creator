@@ -1,4 +1,4 @@
-import { Bot } from "grammy";
+import { Bot, type Context } from "grammy";
 import type { InlineKeyboardMarkup, MessageEntity } from "grammy/types";
 import { CommandGroup } from "@grammyjs/commands";
 import { StatelessQuestion } from "@grammyjs/stateless-question";
@@ -19,7 +19,6 @@ import {
   renderMenuMarkup,
   renderMenuTemplate,
   scopeCommandRunnerToGroup,
-  TGAPI_PLATFORM_LABELS,
   varsFromContext,
   type MenuCommandRegistry,
   type MenuCommandRunner,
@@ -28,16 +27,18 @@ import {
 import type { BotMenuConfig } from "@/services/bot-menu";
 import {
   deriveTgApiShortName,
-  detectTgApiLang,
+  negotiateTgApiLang,
   renderTgApiTextTemplate,
   resolveTgApiTexts,
   tgApiInterfaceMode,
   TGAPI_APP_PLATFORMS,
-  TGAPI_SYSTEM_TEXTS,
+  resolveTgApiSystemTexts,
+  tgApiPlatformLabels,
   type TgApiBotConfig,
   type TgApiLang,
 } from "@/services/tgapi-config";
 import { resolveTgApiLanguageValue } from "@/services/tgapi-language";
+import type { BotTextSource } from "@/services/bot-messages";
 import { filterTelegramMenuCommands } from "@/services/telegram-commands";
 import type { TgOrgScrapeResult } from "@/services/my-telegram-org";
 import {
@@ -56,6 +57,7 @@ import {
 } from "@/services/tgapi-flow-text";
 import { registerBuiltinCommandHandlers } from "./builtin-commands";
 import { registerTgApiConversation } from "./tgapi-conversation";
+import { clickedButtonText, openSupportMenu, SUPPORT_COMMAND_NAME } from "./support";
 import type { BotFeatureConfig } from "@/services/bot-feature-config";
 import {
   checkTgApiGateBan,
@@ -67,6 +69,16 @@ import {
   sendTgApiStarsInvoice,
   verifyTgApiUnlockCode,
 } from "../tgapi-gate";
+
+/** v4.0.9：发送一条可配置文案；文案置空 = 不发送（返回 undefined，调用方按需处理） */
+async function sayText(
+  target: { reply: (text: string, other?: Parameters<Context["reply"]>[1]) => ReturnType<Context["reply"]> },
+  text: string,
+  other?: Parameters<Context["reply"]>[1],
+): Promise<ReturnType<Context["reply"]> | undefined> {
+  if (!text.trim()) return undefined;
+  return target.reply(text, other);
+}
 
 /**
  * TGAPI申请 机器人（v2.1.10）—— my.telegram.org APP 申请对话流程 +
@@ -173,6 +185,8 @@ export interface TgApiHandlerOptions {
   commandIds: number[];
   /** v2.3 机器人功能配置（自定义键盘按钮「门禁解锁」/键盘面板门禁开关前置校验） */
   feature?: BotFeatureConfig;
+  /** v4.0.9 机器人共享文案源（键盘按钮「指令不可用/链接不可用/内容为空」等提示按语言取值） */
+  textSource: BotTextSource;
 }
 
 export async function registerTgApiHandlers(
@@ -187,11 +201,9 @@ export async function registerTgApiHandlers(
   const menuEnabled = options.feature?.menu.enabled ?? true;
   const keyboardEnabled = options.feature?.keyboard.enabled ?? Boolean(cfg.customKeyboard);
 
-  /** 会话语言偏好优先，未设置按用户 language_code 自动识别（zh* → 中文） */
+  /** 会话语言偏好优先，未设置按用户 language_code 协商（zh* → 中文，其余 → 英文；v4.0.9 支持追加语言） */
   function langOf(ctx: BotContext): TgApiLang {
-    const remembered = ctx.session.tgapiLang;
-    if (remembered === "zh" || remembered === "en") return remembered;
-    return detectTgApiLang(ctx.from?.language_code);
+    return negotiateTgApiLang(cfg, ctx.session.tgapiLang, ctx.from?.language_code);
   }
 
   // ---------------------------------------------------------------------------
@@ -234,7 +246,14 @@ export async function registerTgApiHandlers(
   // 生效条件 = 键盘模式 && 键盘配置非空（空键盘回落内嵌按钮）。
   // ---------------------------------------------------------------------------
   if (keyboardEnabled && tgApiInterfaceMode(cfg) === "keyboard" && cfg.customKeyboard) {
-    await registerTgApiConversation(bot, { cfg, botId, keyboard: cfg.customKeyboard, registry, feature: options.feature });
+    await registerTgApiConversation(bot, {
+      cfg,
+      botId,
+      keyboard: cfg.customKeyboard,
+      registry,
+      feature: options.feature,
+      textSource: options.textSource,
+    });
     // 加群申请自动通过（与内嵌模式同一能力，对话模式下仍需生效）
     bot.on("chat_join_request", async (ctx) => {
       const joinRequest = ctx.chatJoinRequest;
@@ -282,28 +301,28 @@ export async function registerTgApiHandlers(
   async function handleUnlockAttempt(ctx: BotContext, lang: TgApiLang, code: string): Promise<void> {
     const from = ctx.from;
     if (!from) return;
-    const sys = TGAPI_SYSTEM_TEXTS[lang];
+    const sys = resolveTgApiSystemTexts(cfg, lang);
     if (cfg.unlockMode !== "captcha") {
-      await ctx.reply(sys.switchedToStars);
+      await sayText(ctx, sys.switchedToStars);
       return;
     }
     // v4.0.6 风控硬控：封禁中的用户不接受验证码输入（到期懒判定放行）
     const ban = await checkTgApiGateBan(gateDeps, BigInt(from.id));
     if (ban.banned) {
-      await ctx.reply(sys.gateBanActive(ban.remainingMinutes));
+      await sayText(ctx, sys.gateBanActive(ban.remainingMinutes));
       return;
     }
     const check = await checkTgApiGateMethod(gateDeps);
     if (check.kind === "method-missing") {
-      await ctx.reply(sys.methodMissing);
+      await sayText(ctx, sys.methodMissing);
       return;
     }
     if (check.kind === "method-unavailable") {
-      await ctx.reply(sys.methodUnavailable);
+      await sayText(ctx, sys.methodUnavailable);
       return;
     }
     if (check.kind === "method-config-invalid") {
-      await ctx.reply(sys.methodConfigInvalid);
+      await sayText(ctx, sys.methodConfigInvalid);
       return;
     }
     const result = await verifyTgApiUnlockCode(
@@ -312,21 +331,19 @@ export async function registerTgApiHandlers(
       { userId: BigInt(from.id), username: from.username ?? null, code },
       {
         onNetworkRetry: async () => {
-          await ctx.reply(sys.networkRetry);
+          await sayText(ctx, sys.networkRetry);
         },
       },
     );
     if (!result.ok) {
       if (result.networkError) {
         // 网络故障不计入用户侧任何代价，明确说明并附带具体原因便于管理员排查
-        await ctx.reply(
-          `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys.unlockNetworkRetry}`,
-        );
+        await sayText(ctx, `${result.message}${result.detail ? `\n原因：${result.detail}` : ""}\n${sys.unlockNetworkRetry}`);
         return;
       }
       // v4.0.6 风控硬控：核验失败计入连续失败数，3 次 → 封禁 30 分钟
       const banned = await recordTgApiGateFailAndBan(gateDeps, BigInt(from.id), from.username ?? null);
-      await ctx.reply(banned ? sys.gateBanTriggered : result.message);
+      await sayText(ctx, banned ? sys.gateBanTriggered : result.message);
       return;
     }
     const persisted = await persistTgApiUnlock(
@@ -336,7 +353,7 @@ export async function registerTgApiHandlers(
       "captcha",
     );
     if (!persisted) {
-      await ctx.reply(sys.unlockPersistFail);
+      await sayText(ctx, sys.unlockPersistFail);
       return;
     }
     // 解锁成功：清除风控连续失败累计
@@ -352,14 +369,14 @@ export async function registerTgApiHandlers(
   /** 发送星星解锁发票（通用门禁组件共享实现；金额未配置绝不放行） */
   async function sendStarsInvoice(ctx: BotContext, lang: TgApiLang): Promise<void> {
     if (!ctx.chat) return;
-    const sys = TGAPI_SYSTEM_TEXTS[lang];
+    const sys = resolveTgApiSystemTexts(cfg, lang);
     const sent = await sendTgApiStarsInvoice(gateDeps, ctx.api, ctx.chat.id);
     if (sent === "not-configured") {
-      await ctx.reply(sys.starsNotConfigured);
+      await sayText(ctx, sys.starsNotConfigured);
       return;
     }
     ctx.session.tgapiStarsInvoiceSent = true;
-    await ctx.reply(sys.starsInvoiceHint(String(cfg.starsAmount ?? "-")));
+    await sayText(ctx, sys.starsInvoiceHint(String(cfg.starsAmount ?? "-")));
   }
 
   /**
@@ -370,10 +387,10 @@ export async function registerTgApiHandlers(
    */
   async function sendUnlockEntry(ctx: BotContext, lang: TgApiLang): Promise<void> {
     const texts = resolveTgApiTexts(cfg, lang);
-    await ctx.reply(texts.start, {
+    await sayText(ctx, texts.start, {
       parse_mode: "HTML",
       reply_markup: {
-        inline_keyboard: [[{ text: "🔐 授权认证", callback_data: TGAPI_UNLOCK_CALLBACK }]],
+        inline_keyboard: [[{ text: texts.gateButton, callback_data: TGAPI_UNLOCK_CALLBACK }]],
       } satisfies InlineKeyboardMarkup,
     });
   }
@@ -424,10 +441,10 @@ export async function registerTgApiHandlers(
       markup = await renderMenuMarkup(menuConfig, bot, registry);
     } else {
       markup = {
-        inline_keyboard: [[{ text: "🔐 授权认证", callback_data: TGAPI_UNLOCK_CALLBACK }]],
+        inline_keyboard: [[{ text: texts.gateButton, callback_data: TGAPI_UNLOCK_CALLBACK }]],
       };
     }
-    const sent = await ctx.reply(texts.start, {
+    const sent = await sayText(ctx, texts.start, {
       parse_mode: "HTML",
       ...(markup ? { reply_markup: markup } : {}),
     });
@@ -436,11 +453,11 @@ export async function registerTgApiHandlers(
       botId,
       userId: BigInt(from.id),
       username: from.username ?? undefined,
-      menuMessageId: sent.message_id,
+      menuMessageId: sent?.message_id,
     });
     console.log(
       `TGAPI bot #${botId} start message sent: user ${from.id} ` +
-        `menu_message=${sent.message_id} (old=${botUser?.menuMessageId ?? "none"})`,
+        `menu_message=${sent?.message_id} (old=${botUser?.menuMessageId ?? "none"})`,
     );
   }
 
@@ -451,23 +468,14 @@ export async function registerTgApiHandlers(
     if (chatType === "private") return false;
     if (chatType !== "group" && chatType !== "supergroup") return true;
     const username = bot.isInited() ? bot.botInfo.username : (await bot.api.getMe()).username;
-    await ctx.reply(
-      lang === "zh"
-        ? "🗝 请在私聊中完成：点击下方按钮打开与我的私聊，发送 /start 开始。"
-        : "🗝 Please continue in a private chat: tap the button below, then send /start.",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: lang === "zh" ? "🗝 打开私聊" : "🗝 Open private chat",
-                url: `https://t.me/${username}`,
-              },
-            ],
-          ],
-        } satisfies InlineKeyboardMarkup,
-      },
-    );
+    const groupTexts = resolveTgApiTexts(cfg, lang);
+    await sayText(ctx, groupTexts.groupStartHint, {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: groupTexts.openChatButton, url: `https://t.me/${username}` }],
+        ],
+      } satisfies InlineKeyboardMarkup,
+    });
     console.log(
       `TGAPI bot #${botId} func button clicked in ${chatType}: user ${ctx.from?.id ?? "?"} -> DM guidance`,
     );
@@ -494,12 +502,12 @@ export async function registerTgApiHandlers(
     // 成功后回读同一 api_id/api_hash，同样算一次成功申请。
     // 1. 解锁门禁（每按钮可选；解锁只允许成功申请一次）—— 唯一门禁提示，不再叠加输入提示
     if (unlockRequired && !(await getTgApiUnlock(botId, BigInt(from.id)))) {
-      const sys = TGAPI_SYSTEM_TEXTS[lang];
+      const sys = resolveTgApiSystemTexts(cfg, lang);
       if (cfg.unlockMode === "captcha") {
-        await unlockQuestion.replyWithHTML(ctx, htmlEscape(texts.unlockPrompt));
+        if (texts.unlockPrompt.trim()) await unlockQuestion.replyWithHTML(ctx, htmlEscape(texts.unlockPrompt));
       } else {
         await sendStarsInvoice(ctx, lang);
-        await ctx.reply(sys.starsInvoiceHint(String(cfg.starsAmount ?? "-")));
+        await sayText(ctx, sys.starsInvoiceHint(String(cfg.starsAmount ?? "-")));
       }
       return;
     }
@@ -538,9 +546,7 @@ export async function registerTgApiHandlers(
     };
     if (!botUser?.appId) {
       const failRaw = templates ? templateText(templates.fail) : "";
-      await ctx.reply(
-        renderMenuTemplate(failRaw || resolveTgApiTexts(cfg, lang).myApiEmpty, varsFromContext(ctx)),
-      );
+      await sayText(ctx, renderMenuTemplate(failRaw || resolveTgApiTexts(cfg, lang).myApiEmpty, varsFromContext(ctx)));
       return;
     }
     const vars = {
@@ -550,9 +556,7 @@ export async function registerTgApiHandlers(
       api_hash: botUser.appHash ?? "-",
     };
     const successRaw = templates ? templateText(templates.success) : "";
-    await ctx.reply(
-      renderMenuTemplate(successRaw || resolveTgApiTexts(cfg, lang).myApiResult, vars),
-    );
+    await sayText(ctx, renderMenuTemplate(successRaw || resolveTgApiTexts(cfg, lang).myApiResult, vars));
     console.log(
       `TGAPI bot #${botId} my api delivered: user ${from.id} app_id=${botUser.appId}`,
     );
@@ -567,9 +571,10 @@ export async function registerTgApiHandlers(
     const lang = langOf(ctx as BotContext);
     if (await guideTgApiFuncToPrivate(ctx as BotContext, lang)) return;
     const responseRaw = responseText(response, lang);
-    if (responseRaw) {
-      const sent = await ctx.reply(renderMenuTemplate(responseRaw, varsFromContext(ctx)));
-      (ctx as BotContext).session.lastBotMessageId = sent.message_id;
+    // v4.0.8：客服支持按钮的「发送消息」槽位改为工单欢迎正文覆盖（不再作为独立提示先行发送）
+    if (responseRaw && func !== "support") {
+      const sent = await sayText(ctx, renderMenuTemplate(responseRaw, varsFromContext(ctx)));
+      (ctx as BotContext).session.lastBotMessageId = sent?.message_id;
     }
     if (func === "start") {
       await sendTgApiStartMessage(ctx as BotContext, lang);
@@ -589,53 +594,48 @@ export async function registerTgApiHandlers(
     if (func === "platform") {
       if (value && isValidTgApiPlatformValue(value)) {
         (ctx as BotContext).session.tgapiPlatform = value;
-        const label = TGAPI_PLATFORM_LABELS[value] ?? value;
+        const label = tgApiPlatformLabels(resolveTgApiTexts(cfg, lang))[value] ?? value;
         const successRaw = responseText(success, lang);
-        const sent = await ctx.reply(
-          renderMenuTemplate(
+        const sent = await sayText(ctx, renderMenuTemplate(
             successRaw || resolveTgApiTexts(cfg, lang).platformSet,
             {
               ...varsFromContext(ctx),
               platform: label,
             },
-          ),
-        );
-        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
+          ));
+        (ctx as BotContext).session.lastBotMessageId = sent?.message_id;
         return;
       }
-      const askMsg = await ctx.reply(
-        lang === "zh"
-          ? "📱 请展开「设置平台」子菜单选择平台（每行 2 个共 8 个平台按钮）；选中平台用于创建 APP 时提交。"
-          : "📱 Please open the 📱 Set Platform submenu to pick a platform (8 options, 2 per row).",
-      );
-      (ctx as BotContext).session.lastBotMessageId = askMsg.message_id;
+      const askMsg = await sayText(ctx, resolveTgApiTexts(cfg, lang).platformHint);
+      (ctx as BotContext).session.lastBotMessageId = askMsg?.message_id;
       return;
     }
     if (func === "help") {
-      const sent = await ctx.reply(
-        renderMenuTemplate(
+      const sent = await sayText(ctx, renderMenuTemplate(
           responseRaw || resolveTgApiTexts(cfg, lang).helpText,
           varsFromContext(ctx),
-        ),
-      );
-      (ctx as BotContext).session.lastBotMessageId = sent.message_id;
+        ));
+      (ctx as BotContext).session.lastBotMessageId = sent?.message_id;
       return;
     }
     if (func === "support") {
-      const sent = await ctx.reply(
-        renderMenuTemplate(
-          responseRaw || resolveTgApiTexts(cfg, lang).supportText,
-          varsFromContext(ctx),
-        ),
+      // v4.0.8 客服支持 / 用户反馈（工单）：发送客服支持消息 + 「提交工单」「我的工单」内嵌按钮
+      //（按钮级 tgapi_response 非空 = 欢迎正文覆盖；消息标题跟随按钮/指令名称）
+      const welcomeOverride = responseRaw
+        ? renderMenuTemplate(responseRaw, varsFromContext(ctx))
+        : undefined;
+      await openSupportMenu(
+        ctx as BotContext,
+        clickedButtonText(ctx),
+        welcomeOverride !== undefined ? { welcome: welcomeOverride } : {},
       );
-      (ctx as BotContext).session.lastBotMessageId = sent.message_id;
       return;
     }
     if (func === "settitle") {
       if (!responseRaw) {
         const texts = resolveTgApiTexts(cfg, lang);
-        const sent = await ctx.reply(renderTgApiTextTemplate(texts.askAppTitle, cfg.appTitle), { parse_mode: "HTML" });
-        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
+        const sent = await sayText(ctx, renderTgApiTextTemplate(texts.askAppTitle, cfg.appTitle), { parse_mode: "HTML" });
+        (ctx as BotContext).session.lastBotMessageId = sent?.message_id;
       }
       (ctx as BotContext).session.tgapi = { state: "prefTitle" };
       (ctx as BotContext).session.tgapiPendingSlot = { success, fail };
@@ -644,10 +644,10 @@ export async function registerTgApiHandlers(
     if (func === "setdescription") {
       if (!responseRaw) {
         const texts = resolveTgApiTexts(cfg, lang);
-        const sent = await ctx.reply(renderTgApiTextTemplate(texts.askAppDescription, cfg.appDescription), {
+        const sent = await sayText(ctx, renderTgApiTextTemplate(texts.askAppDescription, cfg.appDescription), {
           parse_mode: "HTML",
         });
-        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
+        (ctx as BotContext).session.lastBotMessageId = sent?.message_id;
       }
       (ctx as BotContext).session.tgapi = { state: "prefDesc" };
       (ctx as BotContext).session.tgapiPendingSlot = { success, fail };
@@ -657,18 +657,18 @@ export async function registerTgApiHandlers(
       const target = resolveTgApiLanguageValue(value);
       if (target) {
         (ctx as BotContext).session.tgapiLang = target;
-        const sent = await ctx.reply(TGAPI_SYSTEM_TEXTS[target].languageHelp(target));
-        (ctx as BotContext).session.lastBotMessageId = sent.message_id;
+        const sent = await sayText(ctx, resolveTgApiSystemTexts(cfg, target).languageHelp(target));
+        (ctx as BotContext).session.lastBotMessageId = sent?.message_id;
         console.log(
           `TGAPI bot #${botId} language switched: user ${from.id} -> ${target} (value=${value})`,
         );
         return;
       }
-      const warn = await ctx.reply("⚠️ 暂时无法切换语言，请稍后重试。");
-      (ctx as BotContext).session.lastBotMessageId = warn.message_id;
+      const warn = await sayText(ctx, resolveTgApiTexts(cfg, lang).languageSwitchFailed);
+      (ctx as BotContext).session.lastBotMessageId = warn?.message_id;
       return;
     }
-    await ctx.reply(`⚠️ 未知的 TGAPI 功能：${func}`);
+    await sayText(ctx, renderMenuTemplate(resolveTgApiTexts(cfg, lang).unknownFunc, { func }));
     console.warn(`TGAPI bot #${botId} unknown tgapi_func from user ${from.id}: ${func}`);
   };
 
@@ -687,7 +687,7 @@ export async function registerTgApiHandlers(
         } else if (func === "start") {
           await sendTgApiStartMessage(ctx as BotContext, lang);
         } else {
-          await ctx.reply(`⚠️ 未知的 TGAPI 功能：${func}`);
+          await sayText(ctx, renderMenuTemplate(resolveTgApiTexts(cfg, lang).unknownFunc, { func }));
         }
       }
     }
@@ -720,7 +720,7 @@ export async function registerTgApiHandlers(
   async function beginApplication(ctx: BotContext, lang: TgApiLang): Promise<void> {
     const texts = resolveTgApiTexts(cfg, lang);
     ctx.session.tgapi = { state: "phone" };
-    await ctx.reply(texts.askPhone, { parse_mode: "HTML" });
+    await sayText(ctx, texts.askPhone, { parse_mode: "HTML" });
   }
 
   /** /start 入口（对应原 ConversationHandler entry_point + fallback；仅私聊） */
@@ -745,23 +745,27 @@ export async function registerTgApiHandlers(
     const from = ctx.from;
     if (!from) return;
     const texts = resolveTgApiTexts(cfg, lang);
-    const sys = TGAPI_SYSTEM_TEXTS[lang];
+    const sys = resolveTgApiSystemTexts(cfg, lang);
     const phone = extractPhoneNumber(
       messageText ?? "",
       ctx.message?.entities,
       contactPhone,
     );
     const attempts = (ctx.session.tgapi?.phoneAttempts ?? 0) + 1;
-    const exhaustedText =
-      `${texts.invalidPhoneFormat}\n\n已连续 3 次手机号格式错误，请发送 /start 重新开始。`;
+    const exhaustedText = renderMenuTemplate(texts.phoneFormatExhausted, {
+      text: texts.invalidPhoneFormat,
+    });
     const notePhoneFailure = async (): Promise<boolean> => {
       ctx.session.tgapi = { ...ctx.session.tgapi, state: "phone", phoneAttempts: attempts };
       if (attempts >= 3) {
-        await ctx.reply(exhaustedText, { parse_mode: "HTML" });
         ctx.session.tgapi = undefined;
+        // v4.0.9：文案置空 = 不发送（会话状态照常重置）
+        if (exhaustedText.trim()) await sayText(ctx, exhaustedText, { parse_mode: "HTML" });
         return false;
       }
-      await ctx.reply(texts.invalidPhoneFormat, { parse_mode: "HTML" });
+      if (texts.invalidPhoneFormat.trim()) {
+        await sayText(ctx, texts.invalidPhoneFormat, { parse_mode: "HTML" });
+      }
       return false;
     };
     if (!phone) {
@@ -780,12 +784,12 @@ export async function registerTgApiHandlers(
           appId: a.apiId,
           appHash: a.apiHash,
         });
-        await ctx.reply(buildAlreadyAppliedHTML(a.phone, {
-          appId: a.apiId,
-          apiHash: a.apiHash,
-          testConfiguration: { ip: "", dc: "" },
-          productionConfiguration: { ip: "", dc: "" },
-        }), { parse_mode: "HTML" });
+        await sayText(ctx, buildAlreadyAppliedHTML(a.phone, {
+            appId: a.apiId,
+            apiHash: a.apiHash,
+            testConfiguration: { ip: "", dc: "" },
+            productionConfiguration: { ip: "", dc: "" },
+          }, resolveTgApiTexts(cfg, lang).appAlreadyApplied), { parse_mode: "HTML" },);
         console.log(
           `TGAPI bot #${botId} already applied credentials delivered: user ${from.id} phone=${phone.slice(0, 6)}****`,
         );
@@ -799,7 +803,7 @@ export async function registerTgApiHandlers(
         randomHash: sent.randomHash,
         transport: sent.transport,
       };
-      await ctx.reply(texts.afterRecvdCode, { parse_mode: "HTML" });
+      await sayText(ctx, texts.afterRecvdCode, { parse_mode: "HTML" });
       console.log(
         `TGAPI bot #${botId} login code requested: user ${from.id} phone=${phone.slice(0, 6)}****`,
       );
@@ -813,13 +817,11 @@ export async function registerTgApiHandlers(
         await notePhoneFailure();
         return;
       }
-      await ctx.reply(
-        kind === "busy"
+      await sayText(ctx, kind === "busy"
           ? sys.serverBusy
           : kind === "rate-limited"
             ? sys.requestCodeRejected24h
-            : sys.requestLoginCodeFail(),
-      );
+            : sys.requestLoginCodeFail());
     }
   }
 
@@ -829,21 +831,24 @@ export async function registerTgApiHandlers(
     const flow = ctx.session.tgapi;
     if (!from) return;
     const texts = resolveTgApiTexts(cfg, lang);
-    const sys = TGAPI_SYSTEM_TEXTS[lang];
+    const sys = resolveTgApiSystemTexts(cfg, lang);
     if (!flow || flow.state !== "code" || !flow.phone || !flow.randomHash) {
       // 会话状态丢失（memory 会话后端在进程重启后清空，与原 GLOBAL_USERS_DICTIONARY 同源）：
       // 明确告知重新开始，绝不静默吞掉
       ctx.session.tgapi = { ...ctx.session.tgapi, state: "phone" };
-      await ctx.reply(sys.sessionLost);
+      await sayText(ctx, sys.sessionLost);
       return;
     }
     // 原实现：先回复进度消息（recieved code. Scarpping web page ...），后续全部 edit
-    const progress = await ctx.reply(texts.beforeSuccLogin);
+    const progress = await sayText(ctx, texts.beforeSuccLogin);
+    // v4.0.9：进度提示文案置空时没有可编辑的进度消息，结果直接以新消息发送
     const editProgress = async (text: string, parseHtml: boolean): Promise<void> => {
-      await ctx.api.editMessageText(ctx.chat!.id, progress.message_id, text, {
-        ...(parseHtml ? { parse_mode: "HTML" } : {}),
+      const other = {
+        ...(parseHtml ? { parse_mode: "HTML" as const } : {}),
         link_preview_options: { is_disabled: true },
-      });
+      };
+      if (progress) await ctx.api.editMessageText(ctx.chat!.id, progress.message_id, text, other);
+      else await sayText(ctx, text, other);
     };
 
     const codeEntities = ctx.message?.entities ?? ctx.message?.caption_entities;
@@ -954,8 +959,12 @@ export async function registerTgApiHandlers(
         // 唯一成功消息 = 固定四行（首行按「本次新建 / 已申请过」区分）；不附加 footer / 成功模板。
         await editProgress(
           wasCreated
-            ? buildAppResultHTML(flow.phone, scraped.info)
-            : buildAlreadyAppliedHTML(flow.phone, scraped.info),
+            ? buildAppResultHTML(flow.phone, scraped.info, resolveTgApiTexts(cfg, lang).appResult)
+            : buildAlreadyAppliedHTML(
+                flow.phone,
+                scraped.info,
+                resolveTgApiTexts(cfg, lang).appAlreadyApplied,
+              ),
           true,
         );
         console.log(
@@ -1005,28 +1014,28 @@ export async function registerTgApiHandlers(
 
     // 设置Title/设置Description 偏好收集（只记录偏好，创建 API 时优先使用）
     if (flow?.state === "prefTitle" || flow?.state === "prefDesc") {
-      const sys = TGAPI_SYSTEM_TEXTS[lang];
+      const sys = resolveTgApiSystemTexts(cfg, lang);
       const input = (messageText ?? "").trim();
       const slot = ctx.session.tgapiPendingSlot;
       ctx.session.tgapi = undefined;
       ctx.session.tgapiPendingSlot = undefined;
       if (flow.state === "prefTitle") {
         if (!input || input.length > APP_TITLE_MAX_LENGTH) {
-          await ctx.reply(sys.titleInvalid);
+          await sayText(ctx, sys.titleInvalid);
           return;
         }
         ctx.session.tgapiPrefTitle = input;
         const raw = responseText(slot?.success, lang) || resolveTgApiTexts(cfg, lang).titleSet;
-        await ctx.reply(renderMenuTemplate(raw, { ...varsFromContext(ctx), title: input }));
+        await sayText(ctx, renderMenuTemplate(raw, { ...varsFromContext(ctx), title: input }));
         return;
       }
       if (!input || input.length > APP_DESCRIPTION_MAX_LENGTH) {
-        await ctx.reply(sys.descriptionInvalid);
+        await sayText(ctx, sys.descriptionInvalid);
         return;
       }
       ctx.session.tgapiPrefDesc = input;
       const raw = responseText(slot?.success, lang) || resolveTgApiTexts(cfg, lang).descriptionSet;
-      await ctx.reply(renderMenuTemplate(raw, { ...varsFromContext(ctx), description: input }));
+      await sayText(ctx, renderMenuTemplate(raw, { ...varsFromContext(ctx), description: input }));
       return;
     }
 
@@ -1067,7 +1076,7 @@ export async function registerTgApiHandlers(
       sendCaptchaPrompt: async (ctx, lang) => {
         // 唯一门禁提示（v2.2.2：不再叠加「请在下方的输入框进行输入」输入提示）
         const texts = resolveTgApiTexts(cfg, lang);
-        await unlockQuestion.replyWithHTML(ctx, htmlEscape(texts.unlockPrompt));
+        if (texts.unlockPrompt.trim()) await unlockQuestion.replyWithHTML(ctx, htmlEscape(texts.unlockPrompt));
       },
       onCaptchaAttempt: (ctx, lang, code) => handleUnlockAttempt(ctx, lang, code),
       onOpen: (ctx, messageText, contactPhone) =>
@@ -1080,14 +1089,12 @@ export async function registerTgApiHandlers(
   bot.callbackQuery(TGAPI_UNLOCK_CALLBACK, async (ctx) => {
     const lang = langOf(ctx);
     const texts = resolveTgApiTexts(cfg, lang);
-    const sys = TGAPI_SYSTEM_TEXTS[lang];
+    const sys = resolveTgApiSystemTexts(cfg, lang);
     const from = ctx.from;
     const chatType = ctx.chat?.type;
     // 已解锁用户点历史按钮：不重复核验（解锁一次永久有效）
     if (from && !from.is_bot && (await getTgApiUnlock(botId, BigInt(from.id)))) {
-      await ctx.answerCallbackQuery({
-        text: lang === "zh" ? "已完成授权认证" : "Already authorized",
-      });
+      await ctx.answerCallbackQuery({ text: texts.alreadyAuthorized });
       if (chatType === "private") await beginApplication(ctx, lang);
       return;
     }
@@ -1095,32 +1102,20 @@ export async function registerTgApiHandlers(
     if (chatType === "private") {
       if (cfg.unlockMode === "captcha") {
         // 点击后发送唯一门禁提示（StatelessQuestion force-reply，要求在输入框输入验证码）
-        await unlockQuestion.replyWithHTML(ctx, htmlEscape(texts.unlockPrompt));
+        if (texts.unlockPrompt.trim()) await unlockQuestion.replyWithHTML(ctx, htmlEscape(texts.unlockPrompt));
       } else {
         await sendStarsInvoice(ctx, lang);
-        await ctx.reply(sys.starsInvoiceHint(String(cfg.starsAmount ?? "-")));
+        await sayText(ctx, sys.starsInvoiceHint(String(cfg.starsAmount ?? "-")));
       }
       return;
     }
     if (chatType !== "group" && chatType !== "supergroup") return;
     const username = bot.isInited() ? bot.botInfo.username : (await bot.api.getMe()).username;
-    await ctx.reply(
-      lang === "zh"
-        ? "🔐 授权认证需要在私聊中完成：点击下方按钮打开与我的私聊，发送 /start 开始。"
-        : "🔐 Authorization must be completed in a private chat: tap the button below to open a chat with me, then send /start.",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: lang === "zh" ? "🔐 私聊我完成授权认证" : "🔐 Authorize in private chat",
-                url: `https://t.me/${username}`,
-              },
-            ],
-          ],
-        } satisfies InlineKeyboardMarkup,
-      },
-    );
+    await sayText(ctx, texts.gateGroupHint, {
+      reply_markup: {
+        inline_keyboard: [[{ text: texts.gatePrivateButton, url: `https://t.me/${username}` }]],
+      } satisfies InlineKeyboardMarkup,
+    });
     console.log(
       `TGAPI bot #${botId} unlock button clicked in ${chatType}: user ${from?.id ?? "?"} -> DM guidance`,
     );
@@ -1177,7 +1172,12 @@ export async function registerTgApiHandlers(
       item.groupId,
       commandName,
       async (ctx) => {
-        await ctx.reply(`⌨️ /${commandName}\n\n${intro}`);
+        // v4.0.8 /support = 客服支持 / 用户反馈入口（工单），与按钮交互同源
+        if (commandName === SUPPORT_COMMAND_NAME) {
+          await openSupportMenu(ctx as BotContext, "");
+          return;
+        }
+        await sayText(ctx, `⌨️ /${commandName}\n\n${intro}`);
       },
     );
     registry.runners.set(commandName, runner);
@@ -1195,7 +1195,7 @@ export async function registerTgApiHandlers(
           await runner(ctx);
           return;
         }
-        await ctx.reply(`⌨️ /${commandName}\n\n${item.intro || item.description}`);
+        await sayText(ctx, `⌨️ /${commandName}\n\n${item.intro || item.description}`);
       });
     }
     bot.use(group);
@@ -1211,7 +1211,9 @@ export async function registerTgApiHandlers(
   bot.on("pre_checkout_query", async (ctx) => {
     const payload = ctx.preCheckoutQuery.invoice_payload;
     if (!payload.startsWith(UNLOCK_PAYLOAD_PREFIX)) {
-      await ctx.answerPreCheckoutQuery(false, { error_message: "无效的支付请求" });
+      await ctx.answerPreCheckoutQuery(false, {
+        error_message: resolveTgApiTexts(cfg, langOf(ctx as BotContext)).paymentInvalid,
+      });
       return;
     }
     await ctx.answerPreCheckoutQuery(true);
@@ -1232,7 +1234,7 @@ export async function registerTgApiHandlers(
       "stars",
     );
     if (!persisted) {
-      await ctx.reply(TGAPI_SYSTEM_TEXTS[lang].unlockPersistFail);
+      await sayText(ctx, resolveTgApiSystemTexts(cfg, lang).unlockPersistFail);
       return;
     }
     ctx.session.tgapiStarsInvoiceSent = false;

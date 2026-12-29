@@ -1,6 +1,7 @@
 import type { Bot } from "grammy";
 import { aiChatCompletion, resolveAiSelection } from "@/services/ai-client";
 import type { BotContext } from "../context";
+import { botText, replyText } from "./i18n";
 
 /**
  * AI 客服中间件（v1.1.0）
@@ -94,13 +95,11 @@ export function registerAiSupport(bot: Bot<BotContext>, config: AiSupportConfig,
     });
 
     if (!result.ok) {
-      await ctx
-        .reply(
-          result.rateLimited
-            ? `⏳ ${result.error}`
-            : "🤖 AI 服务暂时不可用，请稍后再试或联系管理员。",
-        )
-        .catch(() => undefined);
+      if (result.rateLimited) {
+        await ctx.reply(`⏳ ${result.error}`).catch(() => undefined);
+      } else {
+        await replyText(ctx, "ai_unavailable");
+      }
       return;
     }
 

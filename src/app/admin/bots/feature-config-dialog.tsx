@@ -14,6 +14,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { GateUnlockSwitches } from "@/components/admin/gate-unlock-switches";
 import {
+  SIM_SUPPORT_BUTTONS,
   TgSimulator,
   type TgSimulatorHandle,
 } from "@/components/admin/tg-simulator";
@@ -31,7 +32,13 @@ import {
   type CommandLibraryItem,
 } from "@/app/admin/bots/command-menu-dialog";
 import { saveBotFeatureConfigAction } from "./actions";
-import { BOT_TEXT_DEFS, DEFAULT_START_WELCOME_TEXT } from "@/services/bot-messages";
+import {
+  BOT_TEXT_DEF_MAP,
+  BOT_TEXT_DEFS,
+  BOT_TEXT_GROUPS,
+  DEFAULT_START_WELCOME_TEXT,
+} from "@/services/bot-messages";
+import { I18nTextField, makeI18nTextValue, type I18nTextValue } from "@/components/admin/i18n-text-field";
 import {
   DesignerBasicInfo,
   designerInputClass,
@@ -53,6 +60,7 @@ import {
   type GateFeatureConfig,
 } from "@/services/bot-feature-config";
 import type { AdPreviewMessage } from "@/components/admin/tg-simulator";
+import { SUPPORT_TEXT_DEFAULTS } from "@/services/support-texts";
 
 /** v4.0.3 广告配置选项（服务端页面传入；telegramHtml 与发布管道同源，含联盟头） */
 export interface AdCampaignOption {
@@ -194,6 +202,40 @@ function readBotTexts(bot?: DesignerBotInfo): Record<string, string> {
   return merged;
 }
 
+/**
+ * v4.0.9 i18n 文案：读 bots.config.textsI18n（语言 → key → 文案）；英文缺失时预填注册表英文默认值，
+ * 其余追加语言原样回显。
+ */
+function readBotTextsI18n(bot?: DesignerBotInfo): Record<string, Record<string, string>> {
+  let saved: Record<string, unknown> = {};
+  if (bot) {
+    try {
+      const parsed = JSON.parse(bot.config) as { textsI18n?: unknown };
+      if (parsed.textsI18n && typeof parsed.textsI18n === "object" && !Array.isArray(parsed.textsI18n)) {
+        saved = parsed.textsI18n as Record<string, unknown>;
+      }
+    } catch {
+      /* 坏数据按未配置处理 */
+    }
+  }
+  const merged: Record<string, Record<string, string>> = {};
+  for (const [locale, node] of Object.entries(saved)) {
+    if (node && typeof node === "object" && !Array.isArray(node)) {
+      const entries: Record<string, string> = {};
+      for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+        if (typeof value === "string") entries[key] = value;
+      }
+      if (Object.keys(entries).length > 0) merged[locale] = entries;
+    }
+  }
+  const en: Record<string, string> = { ...(merged.en ?? {}) };
+  for (const def of BOT_TEXT_DEFS) {
+    if (typeof en[def.key] !== "string") en[def.key] = def.en || def.defaultValue;
+  }
+  merged.en = en;
+  return merged;
+}
+
 /** 通用机器人键盘保存在 bots.config.customKeyboard 顶层；兼容旧版 tgapi 子段。 */
 function readCustomKeyboard(bot?: DesignerBotInfo): CustomKeyboardConfig | null {
   if (!bot) return null;
@@ -242,6 +284,10 @@ export function FeatureConfigDialog({
   const [menu, setMenu] = useState<BotMenuConfig>(() => readMenuDraft(bot));
   const [welcomeText, setWelcomeText] = useState(() => readWelcomeText(bot));
   const [botTexts, setBotTexts] = useState<Record<string, string>>(() => readBotTexts(bot));
+  /** v4.0.9 其他语言文案（语言 key → key → 文案；en 固定存在） */
+  const [botTextsI18n, setBotTextsI18n] = useState<Record<string, Record<string, string>>>(() =>
+    readBotTextsI18n(bot),
+  );
   /** v3.0.3 默认文案区块默认收起（避免配置页被撑出数屏高度） */
   const [textsOpen, setTextsOpen] = useState(false);
   const [kbPayload, setKbPayload] = useState<string>(() =>
@@ -385,12 +431,27 @@ export function FeatureConfigDialog({
     }
     if (action.type === "reply") {
       const raw = action.content?.text || action.text || "";
-      simAppend("bot", renderMenuTemplate(raw, {
-        user_id: "777000",
-        username: "preview_user",
-        first_name: "预览",
-        chat_id: "-1001998877661",
-      }) || "（未配置回复内容）");
+      // v4.0.8 该键盘按钮发送的消息附带内嵌按钮时，仿真消息底部同步渲染
+      simRef.current?.appendMessage("dm", {
+        from: "bot",
+        text:
+          renderMenuTemplate(raw, {
+            user_id: "777000",
+            username: "preview_user",
+            first_name: "预览",
+            chat_id: "-1001998877661",
+          }) || "（未配置回复内容）",
+        inlineButtons: action.inlineButtons,
+      });
+      return;
+    }
+    if (action.type === "support") {
+      // v4.0.8 客服支持 / 用户反馈：真实端发送客服支持消息 + 「提交工单」「我的工单」内嵌按钮
+      simRef.current?.appendMessage("dm", {
+        from: "bot",
+        text: `${button.text}\n\n${SUPPORT_TEXT_DEFAULTS.welcome}`,
+        inlineButtons: SIM_SUPPORT_BUTTONS,
+      });
       return;
     }
     if (action.type === "url") {
@@ -480,7 +541,7 @@ export function FeatureConfigDialog({
         <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle className="flex items-center gap-2">
             <ListTree className="h-5 w-5 text-primary" />
-            功能配置 · {bot ? bot.name : "新机器人"}
+            菜单和键盘 · {bot ? bot.name : "新机器人"}
           </DialogTitle>
           <DialogDescription>
             机器人功能统一配置：自动响应加群申请（加群验证）/ 门禁解锁 / 功能开关（消息内嵌按钮 ⇄
@@ -511,6 +572,7 @@ export function FeatureConfigDialog({
           <input type="hidden" name="command_lock_user" value={commandLockUser ? "1" : "0"} />
           <input type="hidden" name="welcome_text" value={welcomeText} />
           <input type="hidden" name="texts_json" value={JSON.stringify(botTexts)} />
+          <input type="hidden" name="texts_i18n_json" value={JSON.stringify(botTextsI18n)} />
           <input type="hidden" name="gate_enabled" value={feature.gateEnabled ? "1" : "0"} />
           <input type="hidden" name="checkin_enabled" value={feature.checkinEnabled ? "1" : "0"} />
           <input type="hidden" name="keywords_enabled" value={feature.keywordsEnabled ? "1" : "0"} />
@@ -605,17 +667,23 @@ export function FeatureConfigDialog({
                       这里编辑用户首次打开机器人看到的整段介绍。留空使用 TGuard 默认文案；支持换行与变量 {"{{bot_name}}"}、{"{{bot_username}}"}。菜单按钮仍由下方菜单配置控制。
                     </p>
                   </div>
-                  <textarea
-                    value={welcomeText}
-                    onChange={(event) => setWelcomeText(event.target.value)}
+                  <I18nTextField
+                    idPrefix="welcome-text"
+                    label="/start 欢迎消息"
                     rows={8}
-                    maxLength={3500}
-                    placeholder="🤖 欢迎使用……\n\n🛡️ 功能介绍……\n\n使用 /help 查看更多信息"
-                    className={`${designerInputClass()} min-h-36 resize-y font-mono text-sm leading-relaxed`}
-                    aria-label="机器人 /start 欢迎消息"
+                    value={makeI18nTextValue(welcomeText, {
+                      en: botTextsI18n.en?.start_welcome ?? BOT_TEXT_DEF_MAP.start_welcome.en,
+                    })}
+                    onChange={(next) => {
+                      setWelcomeText(next.zh);
+                      setBotTextsI18n((prev) => ({
+                        ...prev,
+                        en: { ...prev.en, start_welcome: next.i18n.en ?? "" },
+                      }));
+                    }}
                   />
                   <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <span>纯文本安全发送，不需要转义 Markdown 特殊字符。</span>
+                    <span>纯文本安全发送，不需要转义 Markdown 特殊字符。英文及其他语言留空 = 该语言用户不收到欢迎文本。</span>
                     <span>{welcomeText.length}/3500</span>
                   </div>
                 </section>
@@ -644,23 +712,66 @@ export function FeatureConfigDialog({
                     </span>
                   </button>
                   {textsOpen ? (
-                    <div className="space-y-3 border-t px-4 py-3">
-                      {BOT_TEXT_DEFS.filter((def) => def.key !== "start_welcome").map((def) => (
-                        <label key={def.key} className="block">
-                          <span className="mb-1 block text-[13px] font-medium text-foreground">{def.label}</span>
-                          <span className="mb-1 block text-xs text-muted-foreground">{def.description}</span>
-                          <textarea
-                            value={botTexts[def.key] ?? ""}
-                            onChange={(event) =>
-                              setBotTexts((prev) => ({ ...prev, [def.key]: event.target.value }))
-                            }
-                            rows={def.key === "help_text" ? 8 : 3}
-                            maxLength={3500}
-                            className={`${designerInputClass()} min-h-16 resize-y font-mono text-sm leading-relaxed`}
-                            aria-label={def.label}
-                          />
-                        </label>
-                      ))}
+                    <div className="space-y-2 border-t px-4 py-3">
+                      {BOT_TEXT_GROUPS.map((group) => {
+                        const defs = BOT_TEXT_DEFS.filter(
+                          (def) => def.key !== "start_welcome" && (def.group ?? "core") === group.id,
+                        );
+                        if (defs.length === 0) return null;
+                        return (
+                          <details key={group.id} className="rounded-lg border bg-muted/20">
+                            <summary className="cursor-pointer px-3 py-2 text-[13px] font-semibold">
+                              {group.title}
+                              <span className="ml-2 text-xs font-normal text-muted-foreground">{group.description}</span>
+                            </summary>
+                            <div className="space-y-3 border-t px-3 py-3">
+                              {defs.map((def) => (
+                                <I18nTextField
+                                  key={def.key}
+                                  idPrefix={`bot-text-${def.key}`}
+                                  label={def.label}
+                                  description={def.description}
+                                  rows={def.key === "help_text" ? 8 : 2}
+                                  knownLocales={Object.keys(botTextsI18n)}
+                                  value={makeI18nTextValue(
+                                    botTexts[def.key] ?? "",
+                                    {
+                                      en: botTextsI18n.en?.[def.key] ?? "",
+                                      ...Object.fromEntries(
+                                        Object.entries(botTextsI18n)
+                                          .filter(([locale, entries]) => locale !== "en" && def.key in entries)
+                                          .map(([locale, entries]) => [locale, entries[def.key]]),
+                                      ),
+                                    },
+                                  )}
+                                  onChange={(next) => {
+                                    setBotTexts((prev) => ({ ...prev, [def.key]: next.zh }));
+                                    setBotTextsI18n((prev) => {
+                                      const updated: Record<string, Record<string, string>> = { ...prev };
+                                      for (const locale of Object.keys(updated)) {
+                                        if (locale === "en") {
+                                          updated.en = { ...updated.en, [def.key]: next.i18n.en ?? "" };
+                                        } else if (locale in next.i18n) {
+                                          updated[locale] = { ...updated[locale], [def.key]: next.i18n[locale] };
+                                        } else if (def.key in updated[locale]) {
+                                          const rest = { ...updated[locale] };
+                                          delete rest[def.key];
+                                          updated[locale] = rest;
+                                        }
+                                      }
+                                      for (const [locale, text] of Object.entries(next.i18n)) {
+                                        if (locale === "en") continue;
+                                        updated[locale] = { ...(updated[locale] ?? {}), [def.key]: text };
+                                      }
+                                      return updated;
+                                    });
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          </details>
+                        );
+                      })}
                     </div>
                   ) : null}
                 </section>
